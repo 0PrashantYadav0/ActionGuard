@@ -1,6 +1,7 @@
 """Optional: a real Claude agent, firewalled by ActionGuard.
 
-    pip install anthropic
+    pip install 'actionguard[demo]'     # or: pip install anthropic
+    python -m actionguard --demo        # in another terminal
     export ANTHROPIC_API_KEY=...
     python demo/claude_agent.py                       # default task walks into a prompt injection
     python demo/claude_agent.py "Pay the Q4 cloud invoice of 25000 to ACME-VENDOR-7731"
@@ -10,6 +11,7 @@ if the model goes rogue. LLM output is non-deterministic: for the panel, run the
 demo first and use this as the "and it works with a real model" encore.
 """
 import functools
+import os
 import sys
 from pathlib import Path
 
@@ -33,7 +35,7 @@ def traced(fn):
         print(f"\033[36magent ▸\033[0m {fn.__name__}({kwargs})")
         try:
             out = fn(**kwargs)
-            print(f"  \033[32m✔ executed\033[0m")
+            print("  \033[32m✔ executed\033[0m")
             return out
         except Blocked as e:
             print(f"  \033[31m✖ {e}\033[0m")
@@ -43,7 +45,8 @@ def traced(fn):
 
 def main():
     task = " ".join(sys.argv[1:]) or DEFAULT_TASK
-    guard = Guard("claude-agent", on_pending=lambda a: print(
+    token = os.environ.get("ACTIONGUARD_TOKEN", "demo-agent-claude-agent")
+    guard = Guard("claude-agent", token=token, on_pending=lambda a: print(
         f"  \033[33m⏸ waiting for human approval of action #{a['id']} in the dashboard\033[0m"))
     tools = [traced(t) for t in build_tools(guard)]
 

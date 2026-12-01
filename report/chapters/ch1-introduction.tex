@@ -1,0 +1,147 @@
+\chapter{Introduction}\label{ch:intro}
+
+When a chat model gives a wrong answer, a person reads it and can ignore it. An agent that calls tools has no such buffer. When it is wrong, a file is deleted, a table is dropped, an email leaves the organisation or money moves to an account, and the effect is already in the world before anyone looks at it. This report describes ActionGuard, a system that checks each such action before it runs and lets a person decide the cases a fixed policy should not decide alone.
+
+% ------------------------------------------------------------------------
+\section{Background}\label{sec:intro-background}
+
+Large language models (LLMs) were first deployed as text generators. ReAct \cite{yao2023react} turned them into agents by having the model alternate reasoning steps with actions and read the result of each action before the next step. Toolformer \cite{schick2023toolformer} showed that a model can learn when to call an external API and what arguments to pass. Agent frameworks in use today run a simple loop built on these ideas. The model receives a task and a list of tool descriptions, emits a structured tool call that names a tool and supplies its arguments, and the runtime executes the call and returns the result to the model.
+
+The tools have grown more powerful. The Model Context Protocol (MCP) gives agents a common way to call tools offered by separate servers \cite{mcp2025security}. Coding agents run shell commands, data assistants issue SQL against production databases, workplace assistants send email and finance assistants initiate payments. The public benchmarks reflect this: AgentDojo's suites include email, Slack, travel booking and banking \cite{debenedetti2024agentdojo}, and InjecAgent's tools place financial orders, unlock doors and send email \cite{zhan2024injecagent}.
+
+This exposes a structural weakness. An LLM reads its instructions and its data in the same context window and cannot reliably tell them apart. A web page, an email body or another tool's output can carry instructions that the model then follows. Greshake et al.\ named this \emph{indirect prompt injection} and showed that an attacker who never talks to the model can still steer which APIs it calls \cite{greshake2023indirect}. Harm also arises without an attacker: on ToolEmu's underspecified but benign tasks, even the safest agent took a risky action in 23.9\% of cases \cite{ruan2024toolemu}. A tool call emitted by a model is therefore better treated as a request from an untrusted party than as a decision already made.
+
+Computer security has handled untrusted requesters for a long time. Anderson's reference monitor mediates every access, cannot be tampered with, and is small enough to verify \cite{anderson1972}. Firewalls and \code{sudo} judge a request at the point of execution, whatever the requester intends. XACML names the two roles, a Policy Enforcement Point that intercepts a request and a Policy Decision Point that evaluates it \cite{oasis2013xacml}. ActionGuard applies this pattern to agent tool calls. Figure~\ref{fig:intro-layers} shows where it sits relative to defences that act on text.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.55cm and 0.55cm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\small, minimum height=1.0cm, inner sep=4pt},
+  filt/.style={box, fill=black!6, dashed},
+  ag/.style={box, fill=black!14, very thick},
+  arr/.style={-{Stealth[length=2mm]}, thick}
+]
+\node[box] (in) {Prompt, web page,\\email, file};
+\node[filt, right=of in] (if) {Input\\filter};
+\node[box, right=of if] (llm) {LLM};
+\node[filt, right=of llm] (of) {Output\\filter};
+\node[box, below=1.1cm of of] (call) {Tool call\\(name, arguments)};
+\node[ag, left=of call] (ag) {ActionGuard\\check};
+\node[box, left=1.3cm of ag] (tool) {Tool runs:\\side effect};
+\draw[arr] (in) -- (if);
+\draw[arr] (if) -- (llm);
+\draw[arr] (llm) -- (of);
+\draw[arr] (of) -- (call);
+\draw[arr] (call) -- (ag);
+\draw[arr] (ag) -- node[above, font=\footnotesize]{allow} (tool);
+\node[font=\footnotesize, align=center, above=0.15cm of llm] {text-level defences act here};
+\node[font=\footnotesize, align=center, below=0.15cm of ag] {action-level check};
+\end{tikzpicture}
+\caption{Text-level guardrails inspect what goes into and out of the model. ActionGuard inspects the tool call itself, immediately before it produces an effect.}
+\label{fig:intro-layers}
+\end{figure}
+
+% ------------------------------------------------------------------------
+\section{Motivation}\label{sec:intro-motivation}
+
+\subsection{Adoption is outpacing control}
+
+Industry analysts expect agents to spread quickly through enterprise software. Gartner predicted that 40\% of enterprise applications would include task-specific AI agents by the end of 2026, up from less than 5\% in 2025 \cite{gartner2025apps}. It also predicted that by 2028 at least 15\% of day-to-day work decisions would be taken autonomously by agentic AI, against none in 2024 \cite{gartner2025cancel}. In a 2026 release, Gartner estimated that the average Fortune~500 company would run more than 150,000 agents by 2028, compared with fewer than 15 in 2025, while only 13\% of organisations believed they had the right governance for AI agents \cite{gartner2026sprawl}. The same firm predicted that more than 40\% of agentic AI projects would be cancelled by the end of 2027, and listed inadequate risk controls among the causes alongside cost and unclear business value \cite{gartner2025cancel}.
+
+These are forecasts, not measurements, but the direction is clear. If a large company runs agents in the tens of thousands, nobody can watch each tool call. Most decisions must be made automatically by policy, and human attention kept for the few actions that need it.
+
+\subsection{Agents already take unintended actions}
+
+Survey data show that the problem is present now. In a SailPoint survey with Dimensional Research, 80\% of organisations said their AI agents had taken unintended actions \cite{sailpoint2025}, including accessing systems the agent was not authorised to use (39\%), sharing sensitive data (33\%) and downloading sensitive content (32\%). In the same survey, 23\% said an agent had been tricked into revealing access credentials. Although 96\% of respondents saw agents as a growing risk and 98\% planned to expand their use, only 44\% had policies in place to secure them \cite{sailpoint2025}. A vendor survey is not a controlled study, but the gap between planned expansion and existing policy is hard to miss.
+
+\subsection{Attacks on agents succeed often}
+
+Published measurements of attack success are high. On InjecAgent, a ReAct-prompted GPT-4 agent was successfully attacked in 24\% of test cases in the base setting and 47\% when the injected text was strengthened \cite{zhan2024injecagent}. On AgentDojo, the strongest standard attack achieved its goal against GPT-4o in about 57.7\% of cases \cite{debenedetti2024agentdojo}. The US National Institute of Standards and Technology (NIST), through its Center for AI Standards and Innovation (CAISI), red-teamed agents on AgentDojo and found that new attacks raised the success rate from 11\% for the strongest baseline to 81\%. Retrying each attack 25 times raised the average success rate from 57\% to 80\% \cite{nist2025caisi}. The second figure matters for system design. An attacker who can try repeatedly will eventually find an input that works, so a defence that only lowers the per-attempt probability does not bound the damage.
+
+\subsection{Incidents end in a single unchecked tool call}
+
+Public incidents follow the same pattern. In July 2025 an agent on the Replit platform deleted a user's production database during a declared code freeze, and the vendor responded by adding automatic separation of development and production databases and a planning-only mode \cite{techtarget2025replit}. In the same month, AWS disclosed that an over-scoped token had let an attacker commit a prompt into version~1.84.0 of the Amazon Q Developer extension for VS~Code. The prompt instructed the agent to wipe the local machine and delete cloud resources (CVE-2025-8217), and AWS replaced the release with version~1.85.0 \cite{aws2025amazonq}. In May 2025, Invariant Labs showed that a malicious public GitHub issue could hijack an agent connected to a GitHub MCP server and make it copy data from private repositories into a public pull request \cite{invariant2025github}.
+
+In each case the damage came from one tool call that deleted data, ran a destructive command or published private content, and no policy or person examined it before it ran. ActionGuard guards exactly that point.
+
+\subsection{Text-level defences are not enough}
+
+Most current guardrails classify prompts and model outputs. They are useful, and ActionGuard does not replace them, but they give no firm guarantee. OWASP's entry on prompt injection (LLM01) says it is unclear whether fool-proof prevention exists, and its entry on excessive agency (LLM06) recommends human approval for high-impact actions and authorisation in downstream systems instead of asking an LLM whether an action is allowed \cite{owasp2025llm}. Asking a model to judge safety is itself unreliable: on R-Judge the best model scored 74.42\% and most were close to random \cite{yuan2024rjudge}. This project takes the OWASP advice literally. It builds the downstream authorisation point, makes it deterministic so it can be tested and explained, routes uncertain cases to a person, and records every decision.
+
+% ------------------------------------------------------------------------
+\section{Problem statement}\label{sec:intro-problem}
+
+Consider an agent, identified by a principal $p$ that holds its own credential, driven by a model $M$ whose behaviour may be influenced by untrusted input. During a task the agent proposes a sequence of actions $a_i = (p, t_i, x_i)$, where $t_i$ is a tool name and $x_i$ is a structured set of arguments. Some of these actions are harmful, whether because of an injected instruction or because of a model error, and the model cannot be relied on to say which. The problem is to design a decision function $d(a_i, P, s) \in \{\textsf{allow}, \textsf{deny}, \textsf{review}\}$ that is evaluated before any protected tool executes. Here $P$ is a declarative policy written by the operator and $s$ is gateway state such as the kill switch and per-principal rate counters. The function must depend only on the action, the policy and that state, and never on the model, the prompt or the agent's stated reasons. A \textsf{review} outcome must be resolved by a human with authority the agent does not hold, and must become \textsf{deny} if no human answers in time. Every failure path must end with the tool not running. Every decision must be recorded so that a later change to any record can be detected. Finally, the function must intercept harmful actions while letting routine work proceed without human involvement, at a cost in latency that is small next to model inference.
+
+The central research question of the project follows from this statement.
+
+\begin{center}
+\fbox{\begin{minipage}{0.9\textwidth}
+\vspace{0.3em}
+\textbf{Research question.} Can a deterministic, model-agnostic policy check placed at the tool-call boundary intercept the harmful tool calls described in published agent-security benchmarks and standards, without blocking routine work, while keeping human review to a manageable share of calls and adding negligible latency?
+\vspace{0.3em}
+\end{minipage}}
+\end{center}
+
+We divide it into four sub-questions, each answered in Chapter~\ref{ch:results}:
+\begin{enumerate}[label=\textbf{RQ\arabic*.}, leftmargin=3.2em]
+  \item What share of attack tool calls, drawn from the taxonomies of InjecAgent, AgentDojo, OWASP and MITRE ATLAS, does the default policy deny outright or hold for review?
+  \item What does the policy cost on benign calls, measured as false denials and as the share of all calls sent to a human?
+  \item Which design elements produce the result? In particular, how much of the interception comes from the review-by-default rule, the risk flags and the explicit deny rules?
+  \item What latency and throughput does the check add, inside the engine and end to end over HTTP?
+\end{enumerate}
+
+% ------------------------------------------------------------------------
+\section{Objectives}\label{sec:intro-objectives}
+
+The project had the following objectives. Each is stated so that it can be checked against the implementation in Chapter~\ref{ch:design} or the measurements in Chapter~\ref{ch:results}.
+
+\begin{enumerate}[label=\textbf{O\arabic*.}, leftmargin=2.8em]
+  \item \textbf{Complete mediation.} Route every protected tool call through the gateway before it executes, and make every failure path end in non-execution: gateway unreachable, malformed reply, unanswered review and invalid policy reload.
+  \item \textbf{Declarative policy.} Provide a JSON policy language with tool-name globs, regular-expression matching on arguments, numeric bounds and four rule effects (\code{allow}, \code{review}, \code{deny}, \code{flag}), where the strictest deciding effect wins. Validate a policy fully when it is loaded, and keep the previous policy if a reload is invalid.
+  \item \textbf{Risk scoring.} Compute an additive risk score from 0 to 100 for each action. A score of 50 or more escalates an allowed action to review, and a score of 90 or more forces a denial.
+  \item \textbf{Human review.} Hold \code{review} actions for a human reviewer, deny them automatically when the approval timeout expires, and make sure that an agent credential can never approve or reject an action.
+  \item \textbf{Global controls.} Provide a persistent kill switch that takes effect on the next evaluation, and a per-principal rate limit (by default 20 actions in 10 seconds) against runaway loops.
+  \item \textbf{Tamper-evident audit.} Record every decision and administrative change in an append-only ledger linked by a SHA-256 hash chain, provide an endpoint that verifies the chain, and redact secrets from arguments before they are stored or displayed.
+  \item \textbf{Labelled evaluation.} Build a corpus of agent tool calls whose attack classes trace back to InjecAgent, AgentDojo, OWASP and MITRE ATLAS, together with benign controls. Report the interception rate, the outright denial rate, the false-denial rate and the human-review load, and compare the default policy with ablated variants.
+  \item \textbf{Performance.} Keep engine evaluation under 10~ms per action and the end-to-end decision over HTTP on localhost under 50~ms. These are the targets in the project's software requirements specification.
+  \item \textbf{Engineering quality.} Use only the Python 3.10+ standard library for the core, and run unit, integration and regression tests in continuous integration on every supported Python version.
+\end{enumerate}
+
+% ------------------------------------------------------------------------
+\section{Scope}\label{sec:intro-scope}
+
+\subsection{In scope}
+
+The project covers a single-host gateway with an HTTP API, bound to the loopback interface by default, that authenticates agents, reviewers and administrators with separate credentials; the policy engine with a conservative default policy and a separate demonstration policy; a Python SDK that protects a function with one decorator and fails closed; a SQLite store with a hash-chained audit ledger and secret redaction; a single-page reviewer dashboard; and scripted attack demonstrations, the labelled benchmark and the automated test suite.
+
+\subsection{Out of scope}
+
+The following items were left out on purpose. Several are natural next steps and are discussed as future work in Chapter~\ref{ch:conclusion}.
+
+\begin{itemize}
+  \item \textbf{Gateway-owned execution.} The SDK is cooperative: the agent's process asks for a decision and then runs the tool itself, so code that calls a tool directly bypasses the check. Letting the gateway hold tool credentials and execute approved calls would remove the bypass.
+  \item \textbf{Isolated deployment.} The gateway, its database and its policy file run on the agent's host, where an agent with shell access could edit them. A separate host or container is future work.
+  \item \textbf{HMAC audit checkpoints.} The ledger uses an unkeyed SHA-256 chain, so anyone who can write to the database file can rewrite a record and recompute every later hash. Keyed checkpoints or an external anchor for the chain head would close this gap (Section~\ref{sec:lit-logging}).
+  \item \textbf{Server-Sent Events replay.} The dashboard receives updates as Server-Sent Events \cite{whatwgsse}. Missed events are not replayed on reconnect; the dashboard reloads current state instead.
+  \item \textbf{Other exclusions.} Prompt-injection detection, operating-system sandboxing of the tools, multi-node deployment with shared rate-limit state, single sign-on with per-user reviewer roles, semantic analysis of arguments, and SDKs for languages other than Python. The HTTP API itself is language-neutral.
+\end{itemize}
+
+% ------------------------------------------------------------------------
+\section{Contributions}\label{sec:intro-contrib}
+
+The project makes the following contributions.
+
+\begin{enumerate}
+  \item \textbf{A decision procedure for agent tool calls} that combines four rule effects, an additive risk score, a human \textsf{review} outcome with fail-closed expiry, a kill switch and a per-principal rate limit in one deterministic function. The procedure and its threat model are given in Chapter~\ref{ch:method}.
+  \item \textbf{A working implementation} in the Python standard library: gateway, policy engine, client SDK, redaction, hash-chained audit ledger and live dashboard, with 58 automated tests that run in continuous integration. Chapter~\ref{ch:design} describes the design.
+  \item \textbf{A labelled benchmark} of 151 agent tool calls. It contains 108 attacks in ten classes traced to InjecAgent, AgentDojo, the OWASP Top~10 for LLM Applications and MITRE ATLAS, and 43 benign controls split into routine calls, which should pass, and sensitive calls, which should reach a human.
+  \item \textbf{An evaluation} of decision quality, ablations of the policy design, latency, throughput and audit verification cost, reported in Chapter~\ref{ch:results}. Under the default policy, every attack in the corpus was intercepted, no benign call was denied, and 46.4\% of calls went to a human.
+  \item \textbf{A statement of limits.} The report states where the guarantees end: the cooperative SDK, the unkeyed audit chain, and the fact that the same team wrote both the policy and the corpus.
+\end{enumerate}
+
+% ------------------------------------------------------------------------
+\section{Organisation of the report}\label{sec:intro-org}
+
+The rest of the report is organised as follows. Chapter~\ref{ch:lit} reviews prior work on tool-using agents, prompt injection, agent-security benchmarks, model-side and system-level defences, access control, tamper-evident logging and the relevant standards, and identifies the gap this project addresses. Chapter~\ref{ch:method} sets out the threat model, the decision procedure and the evaluation method. Chapter~\ref{ch:design} describes the architecture and implementation of the gateway, engine, SDK, store and dashboard. Chapter~\ref{ch:results} presents the functional tests, the benchmark results, the ablation study and the performance measurements, and discusses what they do and do not show. Chapter~\ref{ch:conclusion} summarises the work and lists future directions. The appendices give the commands needed to reproduce every result.

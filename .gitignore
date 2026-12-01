@@ -3,3 +3,7 @@ __pycache__/
 actionguard.db
 node_modules/
 .DS_Store
+build/
+dist/
+*.egg-info/
+.claude/worktrees/

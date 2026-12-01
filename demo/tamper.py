@@ -4,9 +4,8 @@
 """
 import sqlite3
 import sys
-from pathlib import Path
 
-db = sys.argv[1] if len(sys.argv) > 1 else str(Path(__file__).resolve().parent.parent / "actionguard.db")
+db = sys.argv[1] if len(sys.argv) > 1 else "actionguard.db"  # same default as the gateway: current directory
 con = sqlite3.connect(db)
 row = con.execute("SELECT seq FROM audit WHERE data LIKE '%\"deny\"%' ORDER BY seq LIMIT 1").fetchone()
 if not row:

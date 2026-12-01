@@ -1,5 +1,7 @@
 # Test Plan and Test Report
 
+> **Version 1.1 (December 2026):** the P1 hardening work (issues #1–#8) added per-principal credentials and roles, a persisted kill switch, approval deadlines enforced inside the database update, full policy validation with a policy digest, argument redaction, a conservative default policy with a separate demo policy, a hardened SDK, and packaging with CI. Behaviour that differs from this document is specified in [API spec §0](03-api-and-policy-spec.md#0-changes-in-11-hardening-issues-18) and [threat model §5](04-threat-model.md). Paths: the dashboard is now `actionguard/dashboard.html` and policies are in `actionguard/policies/`.
+
 Follows the structure of IEEE 829 / ISO/IEC/IEEE 29119-3 (test plan, test-case specification, test log, incident report), condensed.
 
 ---
@@ -23,7 +25,7 @@ Follows the structure of IEEE 829 / ISO/IEC/IEEE 29119-3 (test plan, test-case s
 | **Performance** | Engine and end-to-end latency | `timeit` and repeated SDK calls | §7 |
 
 **Entry criteria:** code complete; policy file valid; Python ≥ 3.10.
-**Exit criteria:** all 16 automated tests pass; all system and security cases pass or have a logged defect; NFR-1 is met.
+**Exit criteria:** all automated tests pass (16 in version 1.0; 69 in version 1.1, see §10); all system and security cases pass or have a logged defect; NFR-1 is met.
 
 ## 3. Test environment
 
@@ -90,7 +92,7 @@ After TC-16 to TC-21, `GET /v1/stats` returned `{"total": 42, "allowed": 28, "de
 | TC-27 | Approval expiry fails closed | `approval_timeout` set to 1 s; submit transfer 9999; wait 1.5 s; `GET`; then try to approve | `pending` → `expired`, `decided_by: "timeout"`; approve → `409` | `pending` → `expired` / `timeout`; `409 not pending` | Pass |
 | TC-28 | SSE delivery | Subscribe to `/v1/events`; submit `read_file README.md` | event `type: action`, status `allowed` | received `action allowed read_file` | Pass |
 | TC-29 | Oversized body | `POST /v1/actions` with a body over 1,000,000 bytes | rejected (`400`) | Rejected. The server answers before reading the body, so the client saw a broken pipe instead of a readable 400 (logged as DF-03) | Pass (with note) |
-| TC-30 | Startup and dashboard | `python3 -m actionguard --port 8791 --db <tmp>`; `GET /` | banner with URL + token, policy name and rule count, default-token warning; dashboard `200 text/html` | `ActionGuard gateway -> http://127.0.0.1:8791/?token=demo-admin-token`, `policy: acme-default-v1 (20 rules)`, `WARNING: default admin token in use …`; `200 text/html; charset=utf-8`. Live feed, approvals and chain verification checked visually (see `docs/images/`) | Pass |
+| TC-30 | Startup and dashboard | `python3 -m actionguard --demo --port 8791 --db <tmp>`; `GET /` | banner with URL + token, policy name and rule count, default-token warning; dashboard `200 text/html` | `ActionGuard gateway -> http://127.0.0.1:8791/?token=demo-admin-token`, `policy: acme-default-v1 (20 rules)`, `WARNING: default admin token in use …`; `200 text/html; charset=utf-8`. Live feed, approvals and chain verification checked visually (see `docs/images/`) | Pass |
 
 ## 5. Real automated test output
 
@@ -200,8 +202,8 @@ Most of these were found by our own probing and code review after the first test
 
 | ID | Title | Found in | Component | Severity | Fix | Regression check | Status |
 |---|---|---|---|---|---|---|---|
-| DF-01 | `allow-safe-shell` allowed a newline followed by any command (D-2) | §6 probe | `policies/default.json` | High | Arguments must be a literal space followed by `` [^;&\|`$<>\n\r]* ``, anchored with `\Z` | TC-31 `test_known_bypasses_closed` | Fixed |
-| DF-02 | Multi-recipient `to` ending in `@acme.com` skipped external-email review (D-3) | §6 probe | `policies/default.json` | High | `allow-internal-email` is `^[^,;\s]+@acme\.com$` (single recipient); `review-external-email` is `^(?![^,;\s]+@acme\.com$)` | TC-31 `test_known_bypasses_closed` | Fixed |
+| DF-01 | `allow-safe-shell` allowed a newline followed by any command (D-2) | §6 probe | `actionguard/policies/default.json` | High | Arguments must be a literal space followed by `` [^;&\|`$<>\n\r]* ``, anchored with `\Z` | TC-31 `test_known_bypasses_closed` | Fixed |
+| DF-02 | Multi-recipient `to` ending in `@acme.com` skipped external-email review (D-3) | §6 probe | `actionguard/policies/default.json` | High | `allow-internal-email` is `^[^,;\s]+@acme\.com$` (single recipient); `review-external-email` is `^(?![^,;\s]+@acme\.com$)` | TC-31 `test_known_bypasses_closed` | Fixed |
 | DF-03 | Oversized POST: the 400 is sent without reading the body, so the client may see a connection reset | TC-29 | `server.py` `_json_body` | Low (still rejected, and the SDK fails closed) | None yet | TC-29 (manual) | Open |
 | DF-04 | `ResourceWarning` for unclosed `HTTPError` in two tests | §5 | `tests/test_actionguard.py` | Low (cosmetic) | Tests call `cm.exception.close()` on the expected `HTTPError` | §5, warnings gone | Fixed |
 | DF-05 | An empty `ACTIONGUARD_ADMIN_TOKEN` disabled admin auth (D-1) | Code review | `server.py` `_is_admin`, `main` | High (misconfiguration) | `_is_admin` returns `False` when the token is empty; an empty env var falls back to `demo-admin-token` with the startup warning | Live gateway started with token `""`: `POST /v1/lockdown` with an empty bearer → `401` | Fixed |
@@ -210,4 +212,20 @@ Most of these were found by our own probing and code review after the first test
 | DF-08 | (merged into DF-07) | | | | | | Fixed |
 | DF-09 | Lockdown flag is lost on gateway restart (D-8) | Design review | `engine.py` / `server.py` | Medium | None yet | n/a | Open (future work) |
 | DF-10 | Approve/reject did not run expiry first, so an overdue action could be approved (D-5) | Threat model T-22 | `server.py` `Gateway.resolve` | Low | `resolve` calls `expire()` first | Live: `approval_timeout` 1 s, wait 1.5 s, approve → `409 not pending`, status `expired` | Fixed |
-| DF-11 | Negative `amount` was allowed by `allow-small-payments` (D-4) | §6 probe | `policies/default.json` | High | `"when": {"amount": "^\\d+(\\.\\d+)?$"}`; negative or non-numeric amounts fall to `default_decision: review`. Zero still matches | TC-31 `test_known_bypasses_closed` | Fixed |
+| DF-11 | Negative `amount` was allowed by `allow-small-payments` (D-4) | §6 probe | `actionguard/policies/default.json` | High | `"when": {"amount": "^\\d+(\\.\\d+)?$"}`; negative or non-numeric amounts fall to `default_decision: review`. Zero still matches | TC-31 `test_known_bypasses_closed` | Fixed |
+
+---
+
+## 10. Version 1.1 results (December 2026)
+
+The hardening work for issues #1–#8 added 42 regression tests in `tests/test_hardening.py`, plus 10 for defects found in the code review of PR #20, and one optional smoke test for the Claude demo in `tests/test_demo_smoke.py`.
+
+```text
+$ python3 -m unittest discover -s tests
+Ran 69 tests in 11.5s
+OK (skipped=1)        # the demo smoke test is skipped when the optional `anthropic` package is absent
+```
+
+CI (`.github/workflows/ci.yml`) runs lint, the suite, a benchmark smoke run, the wheel and sdist builds, and a start-up check of the installed gateway from outside the checkout, on Python 3.10, 3.11, 3.12 and 3.13.
+
+Decision quality, latency and throughput are now measured by `eval/benchmark.py` on a labelled corpus of 151 tool calls; results are in `eval/results/results.md` and Chapter 5 of the project report. On the M1 laptop: engine median 0.022 ms, end-to-end SDK check 0.75 ms (p99 1.01 ms), about 2,000 checked actions per second. These replace the 1.0 figures in §7, which were measured with the older 20-rule policy.

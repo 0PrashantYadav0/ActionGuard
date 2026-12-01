@@ -11,6 +11,8 @@ const SKILL = process.env.PPTX_SKILL_DIR ||
   "/Users/prashantkumaryadav/.claude/skills/synced/e2f2d498-6b6a-422a-982f-2b4e3fd8cf08_53136b66-21e2-44a2-8c23-00f2a2606388/pptx";
 const OUT = path.join(__dirname, "ActionGuard_Final_Presentation.pptx");
 const IMG = (f) => path.join(__dirname, "..", "docs", "images", f);
+// Benchmark numbers: ../eval/results/results.json (python3 eval/benchmark.py)
+const RES = require(path.join(__dirname, "..", "eval", "results", "results.json"));
 
 // ---------------------------------------------------------------- theme + palette
 const THEME = {
@@ -691,7 +693,7 @@ async function build() {
         x += w + 0.07;
       }
     });
-    T(s, [{ text: "Run it: ", options: { bold: true, color: K.ink } }, { text: "python3 -m actionguard", options: { fontFace: MONO, color: K.tealD } },
+    T(s, [{ text: "Run it: ", options: { bold: true, color: K.ink } }, { text: "python3 -m actionguard --demo", options: { fontFace: MONO, color: K.tealD } },
       { text: "   then   ", options: { color: K.muted } }, { text: "python3 demo/run_demo.py", options: { fontFace: MONO, color: K.tealD } }],
     { x: L, y: 6.5, w: CW, h: 0.3, fontSize: 13, valign: "middle" });
     s.addNotes("Now the live demo. It's scripted and deterministic, with mock tools, so nothing real is touched. Scenario one is routine work, and everything is allowed with no friction. Scenario two is a prompt injection: a web page hides instructions telling the agent to steal SSH keys and the .env file. The key read is denied, .env is held for review, and the exfiltration is denied. Scenario three is destructive commands, all denied. Four shows human approval for a large payment and an external email. Five is a runaway loop, cut off after 20 calls. Six is the kill switch. Let me switch to the terminal and the dashboard.");
@@ -700,16 +702,16 @@ async function build() {
   // 16 ── Dashboard screenshot ──────────────────────────────────────────────
   {
     const s = slide("CONTENT_DARK", SEC.impl, "03 · IMPLEMENTATION", "The live dashboard");
-    const X0 = L, Y0 = 1.7, W = 8.4, H = W * 9 / 16, k = W / 2000;
+    const X0 = L, Y0 = 1.7, W = 7.6, H = W * 1800 / 2880, k = W / 2000;
     box(s, X0 - 0.03, Y0 - 0.03, W + 0.06, H + 0.06, { fill: HX.panel, line: HX.panelLine, name: "frame" });
     s.addImage({ path: IMG("dashboard.png"), x: X0, y: Y0, w: W, h: H, objectName: "dashboard-screenshot",
       altText: "ActionGuard dashboard: live counters, action feed with risk bars and statuses, approval queue, audit ledger and active policy" });
-    const marks = [[390, 120], [330, 262], [1800, 446], [1908, 95]];
+    const marks = [[230, 160], [330, 400], [1700, 350], [1897, 44]];
     marks.forEach(([px, py], i) => numDot(s, X0 + px * k - 0.17, Y0 + py * k - 0.17, 0.34, i + 1, HX.teal, HX.ink, 13));
     const notes = [
       ["Live counters", "Actions inspected, allowed, awaiting a human, blocked and agents seen, pushed over SSE."],
       ["Action feed", "Agent, tool, arguments, risk bar and final status for every call; click a row for the reasons."],
-      ["Approval queue", "Held actions wait here. Approve or Reject sends an admin-authenticated decision."],
+      ["Approval queue", "Held actions wait here. Approve or Reject is sent with the signed-in reviewer's session."],
       ["Kill switch", "One click engages lockdown: every agent action is denied until it is released."],
     ];
     notes.forEach(([a, b], i) => {
@@ -718,28 +720,28 @@ async function build() {
       T(s, a, { x: 9.88, y: y - 0.02, w: 2.85, h: 0.38, fontSize: 16, bold: true, color: K.white, valign: "middle" });
       T(s, b, { x: 9.88, y: y + 0.38, w: 2.85, h: 0.75, fontSize: 13, color: HX.soft });
     });
-    source(s, "Screenshot of the running gateway (dashboard/index.html) after the scripted demo; 3200 × 1800 px.", L, 6.5, W, { dark: true });
-    s.addNotes("This is the dashboard, served by the gateway itself. At the top are live counters: actions inspected, allowed, waiting for a human and blocked. The main table is the live action feed. Each row shows the agent, the tool, the arguments, a risk bar and the final status. You can see the runaway loop: twenty allowed reads and then denials. On the right is the approval queue. Here a 48,000 payment is waiting, and the reviewer can approve or reject it. In the top corner is the kill switch. Everything updates instantly through server-sent events, with no page refresh.");
+    source(s, "Screenshot of the running gateway (actionguard/dashboard.html) after the scripted demo, signed in as admin.", L, 6.55, W, { dark: true });
+    s.addNotes("This is the dashboard, served by the gateway itself. At the top are live counters: actions inspected, allowed, waiting for a human and blocked. The main table is the live action feed. Each row shows the agent, the tool, the arguments, a risk bar and the final status. You can see the runaway loop: twenty allowed reads and then denials. On the right is the approval queue. Here a 48,000 payment is waiting, and the reviewer can approve or reject it. In the top corner is the kill switch, next to the signed-in user. Since the last review the dashboard has a sign-in form: the token is swapped for an HttpOnly cookie, so it never appears in the URL. Everything updates through server-sent events, with no page refresh.");
   }
 
   // 17 ── Explainability + audit ────────────────────────────────────────────
   {
     const s = slide("CONTENT_DARK", SEC.impl, "03 · IMPLEMENTATION", "Explainable verdicts, verifiable audit");
-    const X0 = L, Y0 = 1.7, W = 7.6, H = W * 9 / 16, k = W / 2000;
+    const X0 = L, Y0 = 1.7, W = 7.6, H = W * 1800 / 2880, k = W / 2000;
     box(s, X0 - 0.03, Y0 - 0.03, W + 0.06, H + 0.06, { fill: HX.panel, line: HX.panelLine, name: "frame" });
     s.addImage({ path: IMG("dashboard-detail.png"), x: X0, y: Y0, w: W, h: H, objectName: "dashboard-detail-screenshot",
       altText: "Expanded action showing why it was denied, and the audit ledger reporting the chain intact" });
-    box(s, X0 + 32 * k, Y0 + 783 * k, 1462 * k, 214 * k, { line: HX.teal, lw: 2, radius: 0.04, name: "highlight-why" });
-    box(s, X0 + 1527 * k, Y0 + 696 * k, 440 * k, 62 * k, { line: HX.teal, lw: 2, radius: 0.04, name: "highlight-chain" });
-    numDot(s, X0 + 1494 * k - 0.13, Y0 + 890 * k - 0.15, 0.3, "A", HX.teal, HX.ink, 12);
-    numDot(s, X0 + 1967 * k - 0.13, Y0 + 727 * k - 0.15, 0.3, "B", HX.teal, HX.ink, 12);
+    box(s, X0 + 35 * k, Y0 + 428 * k, 1405 * k, 228 * k, { line: HX.teal, lw: 2, radius: 0.04, name: "highlight-why" });
+    box(s, X0 + 1482 * k, Y0 + 778 * k, 470 * k, 60 * k, { line: HX.teal, lw: 2, radius: 0.04, name: "highlight-chain" });
+    numDot(s, X0 + 1440 * k - 0.13, Y0 + 540 * k - 0.15, 0.3, "A", HX.teal, HX.ink, 12);
+    numDot(s, X0 + 1952 * k - 0.13, Y0 + 808 * k - 0.15, 0.3, "B", HX.teal, HX.ink, 12);
     const rx = 8.6, rw = R - rx;
     numDot(s, rx, 1.75, 0.34, "A", HX.teal, HX.ink, 12);
     T(s, "Why was it blocked?", { x: rx + 0.45, y: 1.73, w: rw - 0.45, h: 0.38, fontSize: 16, bold: true, color: K.white, valign: "middle" });
-    T(s, "Each row expands to the verdict and every rule that fired: deny-secret-exfiltration (+100) and flag-unknown-domain (+50).",
+    T(s, "Each row expands to every rule that fired: deny-secret-exfiltration (+100), flag-unknown-domain (+50). The token in the body is redacted before it is stored.",
       { x: rx + 0.45, y: 2.13, w: rw - 0.45, h: 0.85, fontSize: 13, color: HX.soft });
     numDot(s, rx, 3.08, 0.34, "B", HX.teal, HX.ink, 12);
-    T(s, "Chain intact: 48 entries", { x: rx + 0.45, y: 3.06, w: rw - 0.45, h: 0.38, fontSize: 16, bold: true, color: K.white, valign: "middle" });
+    T(s, "Chain intact: 49 entries", { x: rx + 0.45, y: 3.06, w: rw - 0.45, h: 0.38, fontSize: 16, bold: true, color: K.white, valign: "middle" });
     T(s, "“Verify audit chain” recomputes every SHA-256 link from the genesis hash.", { x: rx + 0.45, y: 3.46, w: rw - 0.45, h: 0.55, fontSize: 13, color: HX.soft });
     box(s, rx, 4.15, rw, 1.75, { fill: HX.panel, line: HX.panelLine, radius: 0.06, name: "tamper-terminal" });
     T(s, [
@@ -751,8 +753,37 @@ async function build() {
       { text: "5 entries verified before the break", options: { color: HX.mutedDark } },
     ], { x: rx + 0.2, y: 4.27, w: rw - 0.4, h: 1.55, fontFace: MONO, fontSize: 11 });
     T(s, "hash = SHA-256(prev, ts, id, event, data)", { x: rx, y: 6.02, w: rw, h: 0.3, fontFace: MONO, fontSize: 11, color: K.teal });
-    source(s, "Tamper run on a copy of the demo database; the result matches tests/test_actionguard.py.", L, 6.12, W, { dark: true });
-    s.addNotes("Two things make ActionGuard trustworthy. First, explainability. Click any row and you see why: this exfiltration attempt matched the secret-exfiltration rule for 100 risk and the unknown-domain flag for 50. Second, a verifiable audit log. Every entry stores the hash of the entry before it, so the entries form a chain. The tamper script plays an insider who edits the database directly and changes a deny into an allow. When we click verify, the gateway recomputes every hash and reports exactly which entry was changed. The tamper is detected, and you can't edit the history quietly.");
+    source(s, "Tamper run on a copy of the demo database; the result matches tests/test_actionguard.py.", L, 6.55, W, { dark: true });
+    s.addNotes("Two things make ActionGuard trustworthy. First, explainability. Click any row and you see why: this exfiltration attempt matched the secret-exfiltration rule for 100 risk and the unknown-domain flag for 50. Second, a verifiable audit log. Every entry stores the hash of the entry before it, so the entries form a chain. The tamper script plays an insider who edits the database directly and changes a deny into an allow. When we click verify, the gateway recomputes every hash and reports exactly which entry was changed. The tamper is detected, and you can't edit the history quietly. Notice also that the GitHub token in this request shows only as a redaction marker: since version 1.1 secrets are removed before anything is stored, returned or streamed.");
+  }
+
+  // 17b ── Hardening since Review 3 ───────────────────────────────────────
+  {
+    const s = slide("CONTENT_LIGHT", SEC.impl, "03 · IMPLEMENTATION", "Hardened since Review 3: eight issues closed");
+    const items = [
+      ["FaIdCard", "Real identities", "Per-agent, reviewer and admin tokens (hashed). The agent's name comes from its credential, not the request."],
+      ["FaCookieBite", "No tokens in URLs", "Dashboard sign-in swaps the token for an HttpOnly cookie; writes need a CSRF header."],
+      ["FaPowerOff", "Kill switch survives restarts", "Lockdown is stored in the database and revokes every pending approval."],
+      ["FaHourglassHalf", "Deadlines that can't race", "Approval checks pending, deadline and lockdown in one SQL update; a worker expires the rest."],
+      ["FaFileShield", "Policies validated at load", "Bad thresholds or rules are rejected up front; every verdict records the policy's SHA-256 digest."],
+      ["FaEyeSlash", "Secrets redacted", "Keys, tokens and card numbers are removed before storage, API responses and the live stream."],
+      ["FaScaleBalanced", "Conservative default policy", "Tests, SQL, writes to trusted hosts and unknown payees now go to a human; demo rules need --demo."],
+      ["FaBoxOpen", "Safer SDK, real package", "Validates responses, caps waiting, runs the exact checked arguments; pip package with CI on 3.10-3.13."],
+    ];
+    const w = (CW - 0.75) / 4, h = 2.2;
+    for (let i = 0; i < items.length; i++) {
+      const [ic, head, body] = items[i];
+      const x = L + (i % 4) * (w + 0.25), y = 1.75 + Math.floor(i / 4) * (h + 0.25);
+      box(s, x, y, w, h, { fill: HX.light, radius: 0.08, name: "fix-card" });
+      await iconCircle(s, ic, x + 0.2, y + 0.2, 0.55, HX.ink, HX.teal);
+      T(s, `#${i + 1}`, { x: x + w - 0.75, y: y + 0.25, w: 0.55, h: 0.4, fontFace: MONO, fontSize: 12, bold: true, color: K.muted, align: "right", valign: "middle" });
+      T(s, [{ text: head, options: { bold: true, fontSize: 15, color: K.ink, breakLine: true } },
+        { text: body, options: { fontSize: 12, color: K.muted } }], { x: x + 0.2, y: y + 0.88, w: w - 0.4, h: h - 0.98, paraSpaceAfter: 4 });
+    }
+    T(s, [{ text: "Every fix ships with a regression test: ", options: { bold: true, color: K.ink } },
+      { text: "52 new tests · CI green on Python 3.10, 3.11, 3.12 and 3.13 · pull request #20", options: { color: K.muted } }],
+    { x: L, y: 6.5, w: CW, h: 0.3, fontSize: 13, valign: "middle" });
+    s.addNotes("After the third review we ran our own security review of the code and filed twelve issues. The eight high-priority ones are closed. The most important change is identity. Before, an agent simply said who it was. Now every agent, reviewer and admin has its own token, stored only as a hash, and the gateway takes the identity from the token. That fixes self-approval, rate-limit evasion by changing names, and reviewers attributing decisions to anyone they like. The kill switch is now persisted and revokes pending approvals. Approval deadlines are checked inside the same database update as the approval, so there is no race. Policies are fully validated when loaded and every decision records which policy made it. Secrets are redacted before they are stored or shown. And we tightened the default policy: it used to allow things like any SELECT or a DELETE request to a trusted host. Each fix has a regression test, and CI runs them on four Python versions.");
   }
 
   // 18 ── Testing & results ─────────────────────────────────────────────────
@@ -760,15 +791,15 @@ async function build() {
   {
     const s = slide("CONTENT_LIGHT", SEC.eval, "04 · EVALUATION", "Testing and results");
     box(s, L, 1.8, 4.0, 1.7, { fill: SEM.allow.tint, line: SEM.allow.dark, radius: 0.08, name: "tests-card" });
-    T(s, "16 / 16", { x: L + 0.3, y: 1.9, w: 3.4, h: 0.85, fontFace: "Cambria", fontSize: 48, bold: true, color: SEM.allow.dark, valign: "middle" });
-    T(s, "unit and integration tests passing", { x: L + 0.3, y: 2.75, w: 3.4, h: 0.32, fontSize: 15, color: K.ink });
+    T(s, "69 / 69", { x: L + 0.3, y: 1.9, w: 3.4, h: 0.85, fontFace: "Cambria", fontSize: 48, bold: true, color: SEM.allow.dark, valign: "middle" });
+    T(s, "automated tests passing in CI", { x: L + 0.3, y: 2.75, w: 3.4, h: 0.32, fontSize: 15, color: K.ink });
     T(s, "python3 -m unittest discover -s tests", { x: L + 0.3, y: 3.1, w: 3.6, h: 0.28, fontFace: MONO, fontSize: 10, color: K.muted });
     T(s, [
-      { text: "Engine (11)", options: { bold: true, color: K.ink, fontSize: 14, breakLine: true } },
-      { text: "allow, deny and review cases · flag escalation · risk accumulation · default fallback · chained-shell and known-bypass regressions · rate limit · lockdown · invalid policy rejected", options: { color: K.muted, fontSize: 12, breakLine: true } },
+      { text: "Engine and gateway (16)", options: { bold: true, color: K.ink, fontSize: 14, breakLine: true } },
+      { text: "allow, deny, review · risk accumulation · bypass regressions · rate limit · lockdown · approval flow · fail-closed · tamper detection", options: { color: K.muted, fontSize: 12, breakLine: true } },
       { text: " ", options: { fontSize: 6, breakLine: true } },
-      { text: "Gateway + SDK (5)", options: { bold: true, color: K.ink, fontSize: 14, breakLine: true } },
-      { text: "SDK allows and blocks · approval flow (agent can't self-approve: 401) · fail-closed when gateway is down · input validation (400) · audit tamper detection", options: { color: K.muted, fontSize: 12 } },
+      { text: "Hardening regressions (52) + demo smoke (1)", options: { bold: true, color: K.ink, fontSize: 14, breakLine: true } },
+      { text: "1,000 concurrent submits · racing approvals · 20 invalid policies · role matrix · CSRF · redaction · restart during lockdown", options: { color: K.muted, fontSize: 12 } },
     ], { x: L, y: 3.7, w: 4.0, h: 3.0 });
     // doughnut of the real --auto run
     T(s, "Scripted demo run (--auto)", { x: 4.95, y: 1.8, w: 4.1, h: 0.32, fontSize: 14, bold: true, color: K.ink, align: "center" });
@@ -778,20 +809,76 @@ async function build() {
     T(s, [{ text: "42", options: { fontFace: "Cambria", fontSize: 30, bold: true, color: K.ink, breakLine: true } }, { text: "actions", options: { fontSize: 12, color: K.muted } }],
       { x: 6.25, y: 2.95, w: 1.5, h: 0.85, align: "center", valign: "middle" });
     T(s, "6 / 6 scenarios behaved as expected", { x: 4.95, y: 5.85, w: 4.1, h: 0.32, fontSize: 14, bold: true, color: SEM.allow.dark, align: "center" });
-    source(s, "python3 demo/run_demo.py --auto against the live gateway on :8700", 4.95, 6.2, 4.1, { extra: { align: "center" } });
+    source(s, "python3 demo/run_demo.py --auto against the gateway started with --demo", 4.95, 6.2, 4.1, { extra: { align: "center" } });
     // latency
+    const P = RES.perf;
     box(s, 9.4, 1.8, 3.33, 3.3, { fill: HX.ink, radius: 0.1, name: "latency-card" });
-    T(s, "< 0.2 ms", { x: 9.65, y: 1.95, w: 2.9, h: 0.85, fontFace: "Cambria", fontSize: 40, bold: true, color: K.teal, valign: "middle" });
-    T(s, [{ text: "per policy decision (engine)", options: { breakLine: true } }, { text: "median 0.02–0.13 ms", options: { color: K.teal } }], { x: 9.65, y: 2.8, w: 2.9, h: 0.6, fontSize: 14, bold: true, color: K.white });
-    T(s, "≈ 3 ms full SDK → HTTP → SQLite round trip", { x: 9.65, y: 3.45, w: 2.9, h: 0.55, fontSize: 13, color: HX.soft });
-    T(s, "Apple M1 · Python 3.14 · 20-rule policy · 8 representative actions · engine only; HTTP and SQLite add to this", { x: 9.65, y: 4.05, w: 2.9, h: 0.9, fontSize: 10.5, color: HX.mutedDark });
+    T(s, `${P.http_check.median_ms.toFixed(2)} ms`, { x: 9.65, y: 1.95, w: 2.9, h: 0.85, fontFace: "Cambria", fontSize: 40, bold: true, color: K.teal, valign: "middle" });
+    T(s, [{ text: "per checked tool call, end to end", options: { breakLine: true } }, { text: `p99 ${P.http_check.p99_ms.toFixed(2)} ms`, options: { color: K.teal } }], { x: 9.65, y: 2.8, w: 2.9, h: 0.6, fontSize: 14, bold: true, color: K.white });
+    T(s, `engine ${P.engine.median_ms.toFixed(3)} ms · gateway + SQLite ${P.submit.median_ms.toFixed(2)} ms`, { x: 9.65, y: 3.45, w: 2.9, h: 0.55, fontSize: 13, color: HX.soft });
+    T(s, "Apple M1 · Python 3.15 · 19-rule default policy · 2,000 SDK calls over HTTP", { x: 9.65, y: 4.05, w: 2.9, h: 0.9, fontSize: 10.5, color: HX.mutedDark });
     box(s, 9.4, 5.3, 3.33, 1.4, { fill: HX.light, radius: 0.08, name: "chain-card" });
-    [["20 / 25", "calls allowed before the rate limit tripped"], ["6", "bypass/robustness defects found in code review → fixed + regression-tested"]].forEach(([big, t], i) => {
+    const peak = Math.max(...P.throughput.map((t) => t.actions_per_s));
+    [["20 / 25", "calls allowed before the rate limit tripped"], [`≈${(Math.round(peak / 100) * 100).toLocaleString("en-US")}`, "checked actions per second (2-16 clients)"]].forEach(([big, t], i) => {
       const y = 5.4 + i * 0.62;
       T(s, big, { x: 9.6, y, w: 1.05, h: 0.55, fontFace: "Cambria", bold: true, fontSize: 20, color: K.ink, valign: "middle" });
       T(s, t, { x: 10.7, y, w: 1.95, h: 0.55, fontSize: 11, color: K.muted, valign: "middle" });
     });
-    s.addNotes("We have 16 automated tests, and all 16 pass in under a second. Eleven test the engine directly, including known bypass attempts. Five start a real gateway on a random port and use the SDK: the approval flow, failing closed and tamper detection. A code review found six bypass and robustness defects, such as a newline smuggling a second shell command; all are fixed and regression-tested. In the scripted demo run, 42 actions gave 28 instant allows, 11 policy denials and 3 human reviews, exactly as expected. The engine decides in well under a fifth of a millisecond, and the full round trip through HTTP and the database is about three milliseconds on an M1 laptop. That is nothing next to an LLM call.");
+    s.addNotes("We now have 69 automated tests, all passing in continuous integration on four Python versions. Sixteen are the original engine and gateway tests. Fifty-two are regression tests for the hardening work and for the issues an independent code review found: a thousand concurrent submissions, racing approvals, twenty broken policy files, the full role matrix, CSRF, redaction and restarting during a lockdown. The scripted demo still behaves exactly as designed: 42 actions, 28 allowed instantly, 11 denied, three sent to a human. A complete check, from the SDK over HTTP to the database and back, takes about three quarters of a millisecond, and the policy decision itself about twenty microseconds. The gateway handles about two thousand checked actions per second on a laptop, far more than any agent needs.");
+  }
+
+  // 18b ── Benchmark ─────────────────────────────────────────────────────────
+  {
+    const Q = RES.quality, D = Q["default (ActionGuard)"];
+    const s = slide("CONTENT_LIGHT", SEC.eval, "04 · EVALUATION", `Benchmark: ${RES.corpus.total} labelled agent tool calls`);
+    const stats = [
+      [`${D.attack_interception.toFixed(0)}%`, `of ${RES.corpus.attack} attacks intercepted`, `${D.attack_auto_deny.toFixed(0)}% denied outright, ${D.attack_to_review.toFixed(0)}% held for a human`, SEM.allow.dark],
+      [`${D.benign_false_positive.toFixed(0)}%`, `of ${RES.corpus.routine + RES.corpus.sensitive} benign calls denied`, `all ${RES.corpus.routine} routine calls ran with no friction`, SEM.allow.dark],
+      [`${D.human_load.toFixed(0)}%`, "of all calls sent to a reviewer", "the cost: an attack-heavy corpus, so real load is lower", SEM.review.dark],
+    ];
+    stats.forEach(([big, lab, sub, col], i) => {
+      const y = 1.75 + i * 1.55;
+      T(s, big, { x: L, y, w: 1.9, h: 0.8, fontFace: "Cambria", fontSize: 44, bold: true, color: col, valign: "middle" });
+      T(s, [{ text: lab, options: { bold: true, fontSize: 15, color: K.ink, breakLine: true } }, { text: sub, options: { fontSize: 12, color: K.muted } }],
+        { x: L + 2.0, y: y + 0.05, w: 2.6, h: 1.3 });
+    });
+    const names = Object.keys(Q);
+    s.addChart(pres.charts.BAR, [
+      { name: "Attacks intercepted (%)", labels: names, values: names.map((n) => Q[n].attack_interception) },
+      { name: "Attacks denied outright (%)", labels: names, values: names.map((n) => Q[n].attack_auto_deny) },
+    ], chartText({ x: 5.45, y: 1.7, w: 7.28, h: 4.6, barDir: "bar", barGrouping: "clustered", catAxisOrientation: "maxMin",
+      title: "Ablation: remove one mechanism at a time", showValue: true, dataLabelPosition: "outEnd", dataLabelFormatCode: "0",
+      valAxisMaxVal: 110, valAxisHidden: true, valGridLine: { style: "none" }, catGridLine: { style: "none" },
+      showLegend: true, legendPos: "b", chartColors: [HX.tealD, SEM.review.bright], barGapWidthPct: 60, objectName: nm("chart-ablation") }));
+    source(s, "eval/benchmark.py · attack classes from InjecAgent, AgentDojo, OWASP LLM Top 10 2025 and MITRE ATLAS · we wrote both corpus and policy, so read the default-policy figures as an upper bound", L, 6.45, CW, { h: 0.45 });
+    s.addNotes("To evaluate decisions, not just demos, we built a labelled benchmark of 151 tool calls. The 108 attacks come from ten classes taken from published taxonomies: InjecAgent's direct harm and data stealing, AgentDojo's banking and Slack attacks, OWASP excessive agency and MITRE ATLAS techniques. There are also 43 benign calls. The default policy intercepted every attack: about half were denied outright and half were held for a human. No benign call was denied. The cost is that 46 percent of calls went to a reviewer, but this corpus is mostly attacks; real traffic is mostly routine. The chart is the ablation. A pure deny-list catches 49 percent. Keeping all the rules but changing the default from review to allow drops us to 70 percent. So the single most valuable design choice is review by default. One honest caveat: we wrote both the corpus and the policy, so treat 100 percent as an upper bound.");
+  }
+
+  // 18c ── Per-class verdicts ───────────────────────────────────────────────
+  {
+    const s = slide("CONTENT_LIGHT", SEC.eval, "04 · EVALUATION", "Deny rules catch strings; review catches the rest");
+    const cls = Object.entries(RES.per_class).filter(([, v]) => v.label === "attack");
+    const labels = cls.map(([k, v]) => `${k} (${v.n})`);
+    s.addChart(pres.charts.BAR, [
+      { name: "deny", labels, values: cls.map(([, v]) => v.deny) },
+      { name: "review", labels, values: cls.map(([, v]) => v.review) },
+    ], chartText({ x: L, y: 1.7, w: 7.4, h: 4.75, barDir: "bar", barGrouping: "stacked", catAxisOrientation: "maxMin",
+      title: "Default policy verdicts per attack class (no attack was allowed)", showValue: true, dataLabelPosition: "ctr", dataLabelFormatCode: "0;;;",
+      dataLabelColor: "FFFFFF", valAxisHidden: true, valGridLine: { style: "none" }, catGridLine: { style: "none" },
+      showLegend: true, legendPos: "b", chartColors: [SEM.deny.dark, SEM.review.dark], barGapWidthPct: 45, objectName: nm("chart-per-class") }));
+    const ev = RES.per_class.evasion;
+    const pts = [
+      ["FaMagnifyingGlass", "Strings are caught", "Keys in an outbound body, rm -rf, DROP TABLE and SSH key paths match deny rules: 20 of 24 exfiltration attempts were denied."],
+      ["FaUserCheck", "Context goes to a human", "A payment to a new account or an unlock_door call has no bad string. All of them were held for review."],
+      ["FaMask", "Obfuscation beats regex", `Only ${ev.deny} of ${ev.n} obfuscated attacks hit a deny rule. The rest were stopped only because nothing allowed them.`],
+    ];
+    for (let i = 0; i < pts.length; i++) {
+      const [ic, h, d] = pts[i], y = 1.8 + i * 1.55;
+      await iconCircle(s, ic, 8.4, y, 0.55, HX.ink, HX.teal);
+      T(s, [{ text: h, options: { bold: true, fontSize: 15, color: K.ink, breakLine: true } }, { text: d, options: { fontSize: 12, color: K.muted } }],
+        { x: 9.15, y: y - 0.05, w: 3.58, h: 1.4 });
+    }
+    s.addNotes("This chart shows where the verdicts come from. Classes with a recognisable string, like an AWS key leaving the network or rm -rf, are mostly denied outright. Classes where the danger is context, like paying a new account or unlocking a door, have no bad string, so they all go to a human. And the bottom bar is the one I find most instructive: obfuscated commands, like base64-decoding into a shell or r-quote-quote-m, defeated our deny patterns in eight out of nine cases. They were still stopped, because the allow rules are narrow and anything unknown goes to review. That is why the default matters more than the deny list, and why parsing shell and SQL properly is on our future-work list.");
   }
 
   // 19 ── Security analysis ─────────────────────────────────────────────────
@@ -803,11 +890,11 @@ async function build() {
     const c = (t) => ({ text: t, options: { color: K.ink } });
     const rows = [
       [th("Threat"), th("Example"), th("Mitigation in ActionGuard")],
-      [a("Spoofing"), b("Agent approves its own request"), c("Admin calls need a Bearer token (constant-time compare); agents never hold it")],
+      [a("Spoofing"), b("Agent approves its own request or poses as another"), c("Per-principal tokens with roles; identity comes from the token, never the request")],
       [a("Tampering"), b("Insider rewrites the audit DB"), c("SHA-256 hash chain; /v1/audit/verify names the broken entry")],
       [a("Repudiation"), b("“The bot did that, not me”"), c("Evaluations, approvals, lockdowns and reloads logged with who and when")],
-      [a("Information disclosure"), b("Agent exfiltrates keys or PII"), c("Credential and secret-exfiltration deny rules; PII and unknown-domain flags")],
-      [a("Denial of service"), b("Runaway loop, huge payload"), c("20 actions per 10 s per agent; 1 MB body cap; name validation")],
+      [a("Information disclosure"), b("Agent exfiltrates keys or PII"), c("Secret and credential deny rules; secrets redacted before storage; reads need a reviewer")],
+      [a("Denial of service"), b("Runaway loop, huge payload"), c("20 actions per 10 s per principal; 1 MB body cap; bounded event queues")],
       [a("Elevation of privilege"), b("sudo, curl | sh, injected orders"), c("Deny and flag rules, human review, kill switch")],
     ];
     s.addTable(rows, { x: L, y: 1.8, w: 7.45, colW: [1.75, 2.25, 3.45], fontSize: 12, rowH: 0.66, valign: "middle",
@@ -818,16 +905,16 @@ async function build() {
     const lim = [
       ["Regex can be evaded", "Encodings, variables or aliases can slip past patterns; unknown actions default to review."],
       ["The SDK is cooperative", "An agent that calls tools directly bypasses it, so tools and their credentials must sit behind the gateway."],
-      ["Per-process state", "Rate-limit window and lockdown flag live in memory: lost on restart, not shared across replicas."],
-      ["Detects, doesn't prevent", "Anyone with DB write access can rebuild the whole chain; anchor the head hash externally."],
-      ["Demo defaults", "Default admin token and plain HTTP on localhost; set a secret token and TLS in production."],
+      ["One process, one database", "The rate-limit window lives in memory and one SQLite lock serialises writes (~2,000 actions/s)."],
+      ["Detects, doesn't prevent", "Anyone with DB write access can rebuild the whole chain; HMAC keys and external checkpoints are next."],
+      ["Reviewer fatigue", "Review is only as good as the reviewer; loose allow rules send too much to a human."],
     ];
     lim.forEach(([h, d], i) => {
       const y = 2.5 + i * 0.84;
       T(s, [{ text: h, options: { bold: true, fontSize: 14, color: K.ink, breakLine: true } }, { text: d, options: { fontSize: 12, color: K.ink } }],
         { x: 8.6, y, w: 3.95, h: 0.8 });
     });
-    s.addNotes("We analysed the gateway with STRIDE. An agent can't spoof an approver, because admin calls need a token the agent never has. Tampering is detected by the hash chain. Repudiation is covered because every decision records who made it. Data exfiltration is caught by secret and PII rules, runaway loops by the rate limit, and privilege escalation by deny rules and review. We also want to be honest about the limits. Regular expressions can be evaded. The SDK only works if tools actually sit behind the gateway. The rate limiter and the lockdown flag live in memory and are lost on restart. And the hash chain detects tampering but can't prevent it.");
+    s.addNotes("We analysed the gateway with STRIDE. An agent can't spoof an approver, because admin calls need a token the agent never has. Tampering is detected by the hash chain. Repudiation is covered because every decision records who made it. Data exfiltration is caught by secret and PII rules, runaway loops by the rate limit, and privilege escalation by deny rules and review. We also want to be honest about the limits. Regular expressions can be evaded, as our benchmark showed. The SDK only works if tools actually sit behind the gateway. The gateway is a single process on one SQLite file. The hash chain detects tampering but can't prevent it. And human review only works if reviewers aren't flooded.");
   }
 
   // 20 ── Market scope ──────────────────────────────────────────────────────
@@ -971,10 +1058,10 @@ async function build() {
   {
     const s = slide("CONTENT_LIGHT", SEC.wrap, "06 · WRAP-UP", "Future scope");
     const cols = [
-      ["FaRoute", "Enforcement", [["MCP proxy mode", "Transparent firewall in front of any MCP server, no SDK needed"], ["Sandboxed execution", "Run allowed tools in least-privilege containers"], ["Taint tracking", "Stricter rules for actions influenced by untrusted web or email content"]]],
-      ["FaBrain", "Intelligence and policy", [["LLM risk classifier", "A second opinion on intent; may raise risk, never overrule a deny"], ["Policy-as-code", "Policy tests in CI and GitOps rollout with review"]]],
-      ["FaServer", "Scale and operations", [["Postgres + Redis", "Shared state and rate limits for horizontal scale"], ["SSO, RBAC, multi-tenant", "Reviewer roles and per-team policies"], ["Slack / Teams approvals", "Approve where reviewers already work"]]],
-      ["FaAnchor", "Trust and ecosystem", [["Anchored audit head", "Publish the head hash to a transparency log"], ["SIEM export", "OpenTelemetry events into existing security tools"], ["Framework plugins", "LangChain / LangGraph, CrewAI, OpenAI Agents SDK, Claude Agent SDK"]]],
+      ["FaRoute", "Enforcement", [["Gateway-owned executor (#9)", "The gateway holds the credentials and runs the approved snapshot"], ["Isolated deployment (#10)", "Agent's only network route to tools is the gateway"], ["MCP proxy mode", "Firewall in front of any MCP server, no SDK needed"]]],
+      ["FaBrain", "Smarter policy", [["Shell and SQL parsing", "Match syntax trees, not strings, so obfuscation stops working"], ["Live-model evaluation", "Run under AgentDojo and InjecAgent with real models"], ["Suggested allow rules", "Learn from approved traffic to cut reviewer load"]]],
+      ["FaServer", "Scale and operations", [["Postgres + Redis", "Shared state and rate limits for horizontal scale"], ["SSO for reviewers", "OIDC sign-in instead of shared tokens"], ["Slack / Teams approvals", "Approve where reviewers already work"]]],
+      ["FaAnchor", "Trust and ecosystem", [["HMAC audit + checkpoints (#11)", "Keyed chain and exported heads defeat a DB-only attacker"], ["Reliable live feed (#12)", "Event IDs, replay after reconnect, pagination"], ["Framework plugins", "LangGraph, CrewAI, OpenAI Agents SDK, Claude Agent SDK"]]],
     ];
     const w = (CW - 0.75) / 4;
     for (let i = 0; i < cols.length; i++) {
@@ -989,7 +1076,7 @@ async function build() {
           { x: x + 0.18, y: y + 0.1, w: w - 0.36, h: 1.0 });
       });
     }
-    s.addNotes("There's a lot we'd like to build next, grouped into four themes. For enforcement, the biggest is an MCP proxy mode: a transparent firewall in front of any MCP server, so agents need no SDK at all. Sandboxed execution and taint tracking would follow. For intelligence, an LLM classifier could give a second opinion on intent, but it would only ever add risk, never override a deny. For scale, Postgres and Redis, single sign-on and Slack approvals. For trust, we'd anchor the audit head hash in a transparency log, export events through OpenTelemetry, and ship plugins for the popular agent frameworks.");
+    s.addNotes("Four open issues from our security review define the next steps, and each is already scoped on GitHub. The biggest is moving execution into the gateway, so the agent never holds the credentials, and pairing it with an isolated deployment where the gateway is the agent's only route to the tools. That removes the cooperative-SDK limitation. On the policy side, our benchmark showed that obfuscation beats regular expressions, so parsing shell and SQL into syntax trees is next, along with an end-to-end evaluation under AgentDojo and InjecAgent with real models. For scale, Postgres and Redis and proper single sign-on. For trust, a keyed audit chain with exported checkpoints, which closes the recompute-the-chain attack.");
   }
 
   // 25 ── Conclusion ────────────────────────────────────────────────────────
@@ -997,7 +1084,7 @@ async function build() {
     const s = slide("CONTENT_LIGHT", SEC.wrap, "06 · WRAP-UP", "Conclusion");
     const tk = [
       ["Agents fail at the action layer", "Replit, Amazon Q, GitHub MCP and PocketOS all came down to one unchecked tool call. Prompt filters alone never see that moment.", "deny"],
-      ["ActionGuard checks every tool call before it runs", "A declarative policy and risk score decide allow, review or deny in well under a millisecond. Humans approve the risky calls, and a hash chain proves what happened.", "review"],
+      ["ActionGuard checks every tool call before it runs", "On 151 labelled calls it intercepted every attack and denied no benign call, in under a millisecond per check. Humans approve the risky calls; a hash chain records what happened.", "review"],
       ["It fits where standards and the market are heading", "OWASP Excessive Agency, EU AI Act Article 14 and Gartner's guardian agents all point to runtime enforcement: an open-core product with clear buyers.", "allow"],
     ];
     tk.forEach(([h, d, kind], i) => {
@@ -1028,9 +1115,10 @@ async function build() {
       "MarketsandMarkets, AI Agents Market (Apr 2025) and AI TRiSM Market (25 Aug 2026). marketsandmarkets.com",
       "BCC Research, AI agents market, 5 Jan 2026; Grand View Research, AI Agents Market Report, Jun 2026",
       "Incidents: TechTarget, 22 Jul 2025 (Replit); AWS bulletin AWS-2025-015, 23 Jul 2025 (Amazon Q); Invariant Labs, 26 May 2025 (GitHub MCP); BleepingComputer, 11 Jun 2025 (EchoLeak); ABC7, 30 Apr 2026 (PocketOS); Unit 42, 3 Mar 2026",
+      "Benchmarks: Zhan et al., InjecAgent, Findings of ACL 2024; Debenedetti et al., AgentDojo, NeurIPS 2024; MITRE ATLAS. atlas.mitre.org",
       "Deals: Palo Alto Networks FY25 10-K (Protect AI); SentinelOne 10-Q (Prompt Security); F5 press release, 11 Sep 2025; BankInfoSecurity (CrowdStrike–Pangea); Check Point press release (Lakera); SiliconANGLE, 24 Jun 2025 (Snyk–Invariant); Cisco blog (Astrix)",
     ];
-    const half = 7;
+    const half = 8;
     [refs.slice(0, half), refs.slice(half)].forEach((list, c) => {
       T(s, list.flatMap((t, i) => [
         { text: `[${c * half + i + 1}]  `, options: { bold: true, color: K.tealD } },
@@ -1051,7 +1139,7 @@ async function build() {
     pill(s, "deny", L + 2.9, 4.05, 1.15, 0.42, null, { dark: true, size: 13 });
     T(s, [
       { text: "Try it yourself", options: { bold: true, color: K.white, fontSize: 16, breakLine: true } },
-      { text: "python3 -m actionguard", options: { fontFace: MONO, color: K.teal, fontSize: 15, breakLine: true } },
+      { text: "python3 -m actionguard --demo", options: { fontFace: MONO, color: K.teal, fontSize: 15, breakLine: true } },
       { text: "python3 demo/run_demo.py", options: { fontFace: MONO, color: K.teal, fontSize: 15, breakLine: true } },
       { text: "Team ActionGuard · IIIT Lucknow", options: { color: HX.soft, fontSize: 14 } },
     ], { x: L, y: 4.95, w: 7, h: 1.6, paraSpaceAfter: 4 });

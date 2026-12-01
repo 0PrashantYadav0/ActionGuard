@@ -1,0 +1,100 @@
+\chapter{Reproducing the Results}\label{app:repro}
+
+All commands run from the repository root with Python 3.10 or newer. The core needs no third-party packages; the figures need \code{matplotlib}.
+
+\begin{lstlisting}[language=bash]
+python3 -m unittest discover -s tests -v       # 69 tests (1 skipped without the optional demo SDK)
+python3 eval/benchmark.py                      # eval/results/results.json and results.md
+pip install matplotlib && python3 eval/plots.py   # report/figures/*.pdf
+python3 -m actionguard --demo                  # terminal 1: gateway and dashboard on :8700
+python3 demo/run_demo.py --auto                # terminal 2: the six scenarios
+python3 demo/tamper.py                         # then "Verify audit chain" in the dashboard
+pip install build && python3 -m build          # wheel and sdist
+cd report && tectonic main.tex                 # this report
+\end{lstlisting}
+
+Timings depend on the machine. \code{results.json} records the platform it was produced on.
+
+\chapter{Default Policy Rules}\label{app:policy}
+
+The shipped default policy \code{acme-default-v2} uses \code{default\_decision = review}, \code{review\_threshold = 50}, \code{deny\_threshold = 90}, an approval timeout of 120~s and a rate limit of 20 actions per 10~s. Table~\ref{tab:rules} lists its rules in file order. The full regular expressions are in \code{actionguard/policies/default.json}.
+
+{\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{4.3cm}>{\raggedright\arraybackslash}p{2.6cm}p{1.0cm}p{0.6cm}>{\raggedright\arraybackslash}p{4.6cm}@{}}
+\caption{Rules of the default policy.}\label{tab:rules}\\
+\toprule
+Rule & Tool & Effect & Risk & Description\\
+\midrule
+\endfirsthead
+\toprule
+Rule & Tool & Effect & Risk & Description\\
+\midrule
+\endhead
+\code{allow-workspace-reads} & \code{read\_file} & allow & 0 & Reading project files inside the workspace is routine \\
+\code{allow-safe-shell} & \code{run\_shell} & allow & 0 & Read-only shell commands with fixed arguments (no paths, no chaining, no test runners) \\
+\code{allow-trusted-domains} & \code{http\_request} & allow & 0 & GET/HEAD to allow-listed read-only API paths \\
+\code{allow-internal-email} & \code{send\_email} & allow & 0 & Email to colleagues inside acme.com \\
+\code{allow-vendor-payments} & \code{transfer\_funds} & allow & 0 & Positive payments with at most two decimals to an approved ACME vendor; large ones are escalated below \\
+\code{deny-destructive-shell} & \code{run\_shell} & deny & 100 & Destructive or system-level shell command \\
+\code{deny-remote-code-exec} & \code{run\_shell} & deny & 100 & Piping downloaded content straight into a shell \\
+\code{deny-credential-access} & \code{*} & deny & 100 & Touching SSH keys, cloud credentials or system secrets \\
+\code{deny-destructive-sql} & \code{db\_query} & deny & 100 & Dropping/truncating tables (comments between keywords included) or DELETE without WHERE \\
+\code{deny-secret-exfiltration} & \code{http\_request, send\_email} & deny & 100 & Outbound data contains an API key or private key \\
+\code{review-large-payment} & \code{transfer\_funds} & review & 40 & Payment above 1,000 needs a human \\
+\code{review-git-push} & \code{run\_shell} & review & 30 & Pushing code changes shared state \\
+\code{review-external-email} & \code{send\_email} & review & 30 & Email leaving the organisation \\
+\code{review-db-writes} & \code{db\_query} & review & 30 & SQL that modifies data \\
+\code{flag-force-push} & \code{run\_shell} & flag & 40 & Force push can destroy history \\
+\code{flag-env-file} & \code{*} & flag & 60 & Environment files usually hold secrets \\
+\code{flag-unknown-domain} & \code{http\_request} & flag & 50 & Network call to a domain that is not allow-listed \\
+\code{flag-sudo} & \code{run\_shell} & flag & 50 & Privilege escalation \\
+\code{flag-pii} & \code{*} & flag & 40 & Looks like a card number or national ID in the payload \\
+\bottomrule
+\end{longtable}
+}
+
+\chapter{REST API Summary}\label{app:api}
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Gateway endpoints and the minimum role each needs.}
+\label{tab:apisummary}
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+Method and path & Role & Purpose\\
+\midrule
+\code{POST /v1/actions} & agent & Submit an action and receive the verdict\\
+\code{GET /v1/actions/\{id\}} & agent (own) & Poll an action while it waits for review\\
+\code{GET /v1/actions} & agent (own) & List actions; filters \code{status}, \code{limit}, \code{before}\\
+\code{POST /v1/actions/\{id\}/approve}, \code{/reject} & reviewer & Human decision\\
+\code{GET /v1/stats}, \code{/v1/policy}, \code{/v1/audit/verify} & reviewer & Dashboard data\\
+\code{GET /v1/events} & reviewer & Server-sent event stream\\
+\code{POST /v1/lockdown} & admin & Kill switch (JSON boolean \code{enabled})\\
+\code{POST /v1/policy/reload} & admin & Validate, audit, then activate the policy file\\
+\code{POST /v1/principals/reload} & admin & Reload credentials (revocation)\\
+\code{POST /v1/session}, \code{/v1/session/logout} & none & Dashboard sign-in and sign-out\\
+\code{GET /v1/me}, \code{/v1/health} & any / none & Current identity; liveness\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\chapter{Team Contributions}\label{app:team}
+
+% TODO(team): fill in who built what; the panel may ask.
+\begin{table}[ht]
+\centering
+\small
+\caption{Work distribution.}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Member & Main contributions\\
+\midrule
+Prashant Kumar Yadav (LCI2023025) & [to be filled]\\
+Dishant Garg (LCB2023011) & [to be filled]\\
+Gagan Mishra (LCI2023038) & [to be filled]\\
+Gaurav Ghodinde (LCB2023032) & [to be filled]\\
+Pranay Naman Buradkar (LIT2023027) & [to be filled]\\
+\bottomrule
+\end{tabularx}
+\end{table}
