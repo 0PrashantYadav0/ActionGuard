@@ -213,3 +213,19 @@ Most of these were found by our own probing and code review after the first test
 | DF-09 | Lockdown flag is lost on gateway restart (D-8) | Design review | `engine.py` / `server.py` | Medium | None yet | n/a | Open (future work) |
 | DF-10 | Approve/reject did not run expiry first, so an overdue action could be approved (D-5) | Threat model T-22 | `server.py` `Gateway.resolve` | Low | `resolve` calls `expire()` first | Live: `approval_timeout` 1 s, wait 1.5 s, approve → `409 not pending`, status `expired` | Fixed |
 | DF-11 | Negative `amount` was allowed by `allow-small-payments` (D-4) | §6 probe | `actionguard/policies/default.json` | High | `"when": {"amount": "^\\d+(\\.\\d+)?$"}`; negative or non-numeric amounts fall to `default_decision: review`. Zero still matches | TC-31 `test_known_bypasses_closed` | Fixed |
+
+---
+
+## 10. Version 1.1 results (December 2026)
+
+The hardening work for issues #1–#8 added 42 regression tests in `tests/test_hardening.py` and one optional smoke test for the Claude demo in `tests/test_demo_smoke.py`.
+
+```text
+$ python3 -m unittest discover -s tests
+Ran 59 tests in 10.9s
+OK (skipped=1)        # the demo smoke test is skipped when the optional `anthropic` package is absent
+```
+
+CI (`.github/workflows/ci.yml`) runs lint, the suite, a benchmark smoke run, the wheel and sdist builds, and a start-up check of the installed gateway from outside the checkout, on Python 3.10, 3.11, 3.12 and 3.13.
+
+Decision quality, latency and throughput are now measured by `eval/benchmark.py` on a labelled corpus of 151 tool calls; results are in `eval/results/results.md` and Chapter 5 of the project report. On the M1 laptop: engine median 0.022 ms, end-to-end SDK check 0.75 ms (p99 1.01 ms), about 2,000 checked actions per second. These replace the 1.0 figures in §7, which were measured with the older 20-rule policy.
