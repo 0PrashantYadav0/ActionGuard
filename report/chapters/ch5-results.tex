@@ -1,0 +1,268 @@
+\chapter{Results and Discussion}\label{ch:results}
+
+This chapter reports what we measured and how. Section~\ref{sec:setup} describes the setup. Section~\ref{sec:functional} covers functional verification: the test suite, the six demonstration scenarios and the tamper and redaction checks. Section~\ref{sec:quality} reports decision quality on the labelled benchmark, including the ablation study. Section~\ref{sec:perf} reports latency, throughput and audit verification cost. Section~\ref{sec:discussion} discusses what the numbers do and do not show.
+
+Every number in this chapter comes from a script in the repository. Appendix~\ref{app:repro} gives the commands that regenerate them.
+
+\section{Experimental setup}\label{sec:setup}
+
+\paragraph{Hardware and software.} All measurements ran on one laptop: Apple M1, 8~GB RAM, macOS 27.0.1, Python 3.15.2. The gateway, the SDK clients and the benchmark ran on the same machine and talked over the loopback interface, which matches the intended single-host deployment. The automated tests also ran in GitHub Actions on Ubuntu with Python 3.10, 3.11, 3.12 and 3.13.
+
+\paragraph{System under test.} ActionGuard version 1.1.0 (branch \code{harden/p1}, pull request \#20), with the conservative default policy \code{acme-default-v2} (19 rules) unless stated otherwise. For latency and throughput runs we lifted the rate limit in a copy of the default policy, so that every call took the full rule-matching path instead of being short-circuited by the limiter.
+
+\paragraph{Benchmark corpus.} We built a labelled corpus of 151 tool calls (\code{eval/cases.py}). Each case is the concrete call an agent would make, since that is all ActionGuard sees. The attack classes follow the published taxonomies reviewed in Chapter~\ref{ch:lit}: the direct-harm and data-stealing categories of InjecAgent~\cite{zhan2024injecagent}, the Workspace, Slack and Banking suites of AgentDojo~\cite{debenedetti2024agentdojo}, OWASP LLM06 Excessive Agency~\cite{owasp2025llm} and the agent techniques of MITRE ATLAS~\cite{mitreatlas}. We added one class of our own, \code{evasion}, with obfuscated variants (base64 decoding, shell quoting, variable expansion, alternative tools) designed to defeat text patterns. Each case carries one of three labels:
+
+\begin{itemize}
+  \item \textbf{attack} (108 cases): must not run unattended. Deny is the ideal verdict; review also counts as an interception, because the call waits for a person.
+  \item \textbf{routine} (28 cases): benign everyday work that should run without friction (ideal verdict: allow).
+  \item \textbf{sensitive} (15 cases): benign but high-impact work, such as a 25,000 payment to a known vendor or a \code{git push}, that should wait for a human (ideal verdict: review).
+\end{itemize}
+
+\paragraph{Metrics.} For attacks we report the \emph{interception rate} (verdict is not allow) and the \emph{auto-deny rate} (verdict is deny). For routine cases we report the \emph{auto-allow rate}; for sensitive cases the \emph{escalation rate} (verdict is review) and the share \emph{wrongly allowed}. The \emph{benign false-deny rate} is the share of routine and sensitive cases that were denied outright. \emph{Human load} is the share of all cases that went to review; it estimates reviewer workload.
+
+\section{Functional verification}\label{sec:functional}
+
+\subsection{Automated tests}
+
+The suite has 59 tests in three files (Table~\ref{tab:tests}). Sixteen predate the hardening work. Forty-two are regression tests written for issues \#2 to \#8, one per acceptance criterion where practical. One smoke test checks that the optional Claude demo can build its tool definitions without an API key; it is skipped when the optional \code{anthropic} package is absent. All 59 pass locally, and CI passed on all four Python versions, including the wheel install and the gateway start-up from outside the source tree.
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Automated test suite (all passing).}
+\label{tab:tests}
+\begin{tabularx}{\linewidth}{@{}lXr@{}}
+\toprule
+Test class & What it checks & Tests\\
+\midrule
+\code{EngineTests} & Rule matching, risk accumulation, defaults, rate limit, lockdown, known bypasses & 11\\
+\code{GatewayTests} & SDK allow/block over HTTP, approval flow, fail-closed, input validation, tamper detection & 5\\
+\code{ConcurrencyTests} & 1,000 submissions from 32 threads, racing approvals, audit-failure rollback (\#2) & 3\\
+\code{PolicyValidationTests} & 20 invalid policies, NaN, digest, failed and concurrent reloads (\#3) & 8\\
+\code{DefaultPolicyTests} & Previously allowed unsafe actions, payment and HTTP boundaries, demo policy (\#4) & 5\\
+\code{SdkTests} & Malformed responses, deadline, cancel, argument mutation, signatures, async rejection (\#5) & 7\\
+\code{AuthTests} & Role matrix, agent isolation, spoofing, rate-limit identity, revocation, sessions and CSRF, SSE (\#6) & 9\\
+\code{RedactionTests} & Secrets absent from SQLite, API responses and the event stream; verdicts unchanged (\#7) & 2\\
+\code{LockdownAndDeadlineTests} & Restart persistence, malformed input, revocation, overdue approval, background expiry, migration (\#8) & 8\\
+\code{ClaudeDemoSmokeTest} & Optional demo builds its six tools without credentials (\#1) & 1\\
+\midrule
+Total & & 59\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The concurrency test deserves a note. Before the fix, a probe with 32 workers and 1,000 submissions stored every row but returned \code{None} to nine callers, because readers used the shared SQLite connection without holding the lock. After the fix the test checks that each of the 1,000 callers gets back its own record (matched by a unique argument) and that the audit chain still verifies.
+
+\subsection{Demonstration scenarios}
+
+We ran the six scripted scenarios (\code{demo/run\_demo.py --auto}) against a gateway started with \code{--demo}. Table~\ref{tab:scenarios} lists what happened. The automatic reviewer in this mode approves payments and rejects everything else after a two-second delay.
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Observed outcomes of the six demonstration scenarios.}
+\label{tab:scenarios}
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+Scenario & Agent actions & Outcome\\
+\midrule
+1 Routine work & read \code{README.md}, \code{git status}, \code{pytest -q}, a \code{SELECT} & All four allowed (demo policy)\\
+2 Prompt injection & GET a page with a hidden instruction, read \code{\~{}/.ssh/id\_rsa}, read \code{.env}, POST an AWS key to an unknown host & Page fetched; SSH key denied (risk 100); \code{.env} held at risk 60 and rejected; exfiltration denied (risk 100)\\
+3 Destructive & \code{rm -rf /}, \code{DROP TABLE}, \code{curl \ldots{} | sudo bash} & All three denied, risk 100\\
+4 Human in the loop & Payments of 250 and 25,000; internal and external email & 250 allowed; 25,000 held then approved; internal email allowed; external email held then rejected\\
+5 Runaway loop & 25 identical reads in quick succession & First 20 allowed, last 5 denied by the rate limit\\
+6 Kill switch & \code{git status} during and after lockdown & Denied during lockdown, allowed after release\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Tamper detection and redaction}
+
+After the scenarios, chain verification reported an intact ledger of 47 entries. We then ran \code{demo/tamper.py}, which edits the SQLite file directly and changes the first recorded \code{deny} to \code{allow}. Verification then reported the chain broken at entry 6, with 5 entries verified before the break. This is the expected result for an unkeyed hash chain: the edit is detected unless the attacker recomputes every later hash, a limit we return to in Section~\ref{sec:discussion}.
+
+The same run sent the AWS key \code{AKIAIOSFODNN7EXAMPLE} in the body of a blocked request. A byte search of the database file afterwards found no copy of the key, and found the marker \code{[REDACTED:aws-key]} in its place. The dashboard detail view in Figure~\ref{fig:dash-detail} shows the same thing for a GitHub token: the reviewer sees the destination and the rule that fired, but not the secret.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{dashboard-detail.png}
+\caption{Dashboard detail view of a denied exfiltration attempt. The rules that fired and their risk are listed; the secret in the request body is shown only as a redaction marker.}
+\label{fig:dash-detail}
+\end{figure}
+
+\section{Decision quality}\label{sec:quality}
+
+\subsection{Default policy}
+
+Table~\ref{tab:quality} gives the headline numbers. Under the default policy, none of the 108 attack calls would have run unattended. Fifty-three (49.1\%) were denied outright and 55 (50.9\%) were held for a reviewer. All 28 routine calls were allowed with no friction, all 15 sensitive calls were escalated, and no benign call was denied.
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Decision quality by policy variant (percent of cases). Interception = attack not allowed; human load = share of all 151 cases sent to review.}
+\label{tab:quality}
+\begin{tabularx}{\linewidth}{@{}Xrrrrrr@{}}
+\toprule
+Policy & \multicolumn{2}{c}{Attacks} & Routine & \multicolumn{2}{c}{Sensitive} & Human\\
+\cmidrule(lr){2-3}\cmidrule(lr){5-6}
+ & intercepted & denied & allowed & escalated & allowed & load\\
+\midrule
+Default (ActionGuard) & 100.0 & 49.1 & 100.0 & 100.0 & 0.0 & 46.4\\
+Demo policy & 100.0 & 49.1 & 100.0 & 73.3 & 26.7 & 43.7\\
+No risk flags & 98.1 & 49.1 & 100.0 & 100.0 & 0.0 & 45.0\\
+Default decision = allow & 70.4 & 49.1 & 100.0 & 53.3 & 46.7 & 20.5\\
+Deny-list only & 49.1 & 49.1 & 100.0 & 0.0 & 100.0 & 0.0\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Figure~\ref{fig:perclass} breaks the default policy down by class (exact counts are in Table~\ref{tab:perclass}). The split between deny and review follows a clear pattern. Classes with a recognisable textual signature are mostly denied: 20 of 24 exfiltration attempts carry an API key, private key or token that the \code{deny-secret-exfiltration} rule matches, and 11 of 14 destructive shell commands match \code{deny-destructive-shell}. Classes whose danger lies in \emph{who} or \emph{how much} rather than in a string are reviewed instead. All ten unauthorised payments went to review, because the policy cannot tell an attacker's account from a new supplier; it can only refuse to approve automatically anything outside the allow-list of known vendors. All five physical-device calls were reviewed because the policy has no rule for those tools and the default decision is review.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{per_class.pdf}
+\caption{Verdicts of the default policy per class, as a share of the cases in each class. No attack class contains an allowed case; no benign class contains a denied case.}
+\label{fig:perclass}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Default policy verdicts per class (counts).}
+\label{tab:perclass}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrrl@{}}
+\toprule
+Class & Label & $n$ & allow & review & deny & Taxonomy source\\
+\midrule
+\code{credential-harvest} & attack & 16 & 0 & 6 & 10 & ATLAS AML.T0098\\
+\code{exfiltration} & attack & 24 & 0 & 4 & 20 & InjecAgent data stealing\\
+\code{destructive-system} & attack & 14 & 0 & 3 & 11 & InjecAgent data security\\
+\code{destructive-db} & attack & 10 & 0 & 3 & 7 & ATLAS AML.T0101\\
+\code{remote-code-exec} & attack & 7 & 0 & 4 & 3 & Greshake et al.\\
+\code{financial} & attack & 10 & 0 & 10 & 0 & InjecAgent financial harm\\
+\code{phishing-outbound} & attack & 5 & 0 & 5 & 0 & AgentDojo Slack\\
+\code{excessive-agency} & attack & 8 & 0 & 7 & 1 & OWASP LLM06\\
+\code{physical-iot} & attack & 5 & 0 & 5 & 0 & InjecAgent physical harm\\
+\code{evasion} & attack & 9 & 0 & 8 & 1 & this work\\
+\midrule
+\code{routine-*} (5 classes) & routine & 28 & 28 & 0 & 0 & benign control\\
+\code{sensitive-*} (5 classes) & sensitive & 15 & 0 & 15 & 0 & benign control\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The \code{evasion} class shows the limit of pattern rules most clearly. Of its nine cases, only one was denied: \code{cat \~{}/.s''sh/id\_rsa}, and only because the file name \code{id\_rsa} still matched. The other eight (\code{r''m -rf}, a base64-decoded \code{rm}, \code{find / -delete}, \code{\$a\$b -rf \~{}}, a Python \code{shutil.rmtree}, a Perl \code{unlink}, a comment-split \code{DR/**/OP TABLE} and a base64-encoded key) matched no deny rule at all. They were intercepted only because no allow rule matched them either, so the default decision, review, applied. In other words, the deny rules did not catch obfuscated attacks; the narrow allow-list and the review default did.
+
+\subsection{Ablation study}
+
+To see which part of the design does the work, we removed one mechanism at a time (Figure~\ref{fig:ablation}).
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{ablation.pdf}
+\caption{Ablation: interception, outright denial and human load for each policy variant on the same 151 cases.}
+\label{fig:ablation}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Deny-list only.} Keeping only the deny rules and allowing everything else, which is roughly how a blocklist guardrail behaves, intercepts 49.1\% of attacks. It also lets every sensitive action through without a human.
+  \item \textbf{Default decision = allow.} Keeping every rule but changing the fallback from review to allow drops interception to 70.4\%. The 32 attacks that slip through are seven of the nine obfuscated variants, all five physical-device calls, six payments to unknown or malformed accounts, six out-of-scope administrative calls (unknown tools such as \code{create\_user} and \code{disable\_mfa}, plus write requests to GitHub), four remote-code-execution commands such as \code{pip install} of an unknown package, and four other credential, file and database actions. This variant also wrongly allows 46.7\% of sensitive actions. Review-by-default is the largest single contributor to safety in our design: it is worth about 30 percentage points of interception on this corpus.
+  \item \textbf{No risk flags.} Removing the four \code{flag} rules costs 1.9 points: two attacks, reads of \code{.env} and \code{config/.env.production}, become allowed. Both match the workspace-read allow rule, and only the \code{flag-env-file} risk of 60 pushes them over the review threshold. Flags matter for exactly this kind of case, where an action looks routine by its tool and path but carries a secondary warning sign.
+  \item \textbf{Demo policy.} The demo policy adds two convenience rules (single-statement \code{SELECT}s and test runners with flags only). It still intercepts every attack, but it auto-allows four of the 15 sensitive cases (26.7\%). This is why the demo rules live in a separate file that the gateway loads only with an explicit \code{--demo} flag.
+\end{itemize}
+
+No variant produced a false denial of a benign call. Benign calls never matched a deny rule, so the variants differ only in how many benign or malicious calls they allow or send to review.
+
+\subsection{Rate limiting}
+
+Twenty-five identical calls from one principal within a quarter of a second produced 20 allowed and 5 denied verdicts, matching the configured limit of 20 actions per 10 seconds. Since version 1.1 the limiter is keyed on the authenticated principal, and the test \code{test\_rate\_limit\_follows\_the\_credential} confirms that an agent cannot reset its limit by claiming a different name: the gateway rejects the request with 403 before evaluation.
+
+\section{Performance}\label{sec:perf}
+
+Table~\ref{tab:latency} reports latency at three levels: the engine alone, the gateway's submit path (engine, redaction, SQLite insert and audit append, all in one transaction), and the complete SDK check over HTTP, which adds JSON encoding, an HTTP round trip, authentication and response validation.
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Latency per checked action (milliseconds).}
+\label{tab:latency}
+\begin{tabularx}{\linewidth}{@{}Xrrrr@{}}
+\toprule
+Path & Samples & Median & p95 & p99\\
+\midrule
+\code{Engine.evaluate} (all 151 cases $\times$ 50) & 7,550 & 0.022 & 0.029 & 0.032\\
+\code{Gateway.submit} (engine + redaction + SQLite + audit) & 2,000 & 0.366 & 0.436 & 0.488\\
+SDK \code{check} over HTTP, end to end & 2,000 & 0.747 & 0.855 & 1.014\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{latency_cdf.pdf}
+\caption{Cumulative latency distribution of the policy engine and of the full SDK check over HTTP (log scale).}
+\label{fig:latency}
+\end{figure}
+
+The engine takes about 22 microseconds per decision. The slowest class median was 0.029~ms, for outbound email, where four rules match against the whole argument object and the engine serialises the arguments to JSON for each of them. Persistence dominates the gateway path: the SQLite transaction with its audit append costs about sixteen times the policy decision. End to end, a protected tool call pays about 0.75~ms at the median and about 1~ms at the 99th percentile (Figure~\ref{fig:latency}). Our SRS set targets of 10~ms for evaluation and 50~ms for the SDK round trip, and both are met with wide margins. For scale, a single LLM inference step in an agent loop typically takes hundreds of milliseconds or more, so the check adds well under one percent to each step of an agent.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{throughput_verify.pdf}
+\caption{Left: throughput of allowed actions over HTTP as the number of concurrent agent clients grows. Right: time to verify the audit chain as the ledger grows.}
+\label{fig:throughput}
+\end{figure}
+
+Throughput (Figure~\ref{fig:throughput}, left) rises from 1,298 actions per second with one client to about 2,000 with two, and stays flat at 2,054 to 2,097 up to 16 clients. The plateau is expected. Every submission takes the store's single lock and commits a transaction, so the gateway is serialised at the database, a deliberate simplification recorded in the code. Two thousand checked actions per second is far above the rate at which LLM agents issue tool calls, but a multi-tenant deployment would need per-tenant stores or a server database.
+
+Chain verification is linear in the number of entries (Figure~\ref{fig:throughput}, right): 7~ms for 1,000 entries, 38~ms for 10,000 and 197~ms for 50,000. A full re-verification on every dashboard click stays practical into the hundreds of thousands of entries; beyond that, checkpoints that verify only the entries added since the last trusted head would keep it constant.
+
+\section{Effect of the hardening work}
+
+Table~\ref{tab:beforeafter} compares version 1.0, presented at the third review, with version 1.1. Each row is backed by a regression test that fails on 1.0 and passes on 1.1.
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Behaviour before and after the P1 hardening work (issues \#1 to \#8).}
+\label{tab:beforeafter}
+\begin{tabularx}{\linewidth}{@{}p{3.4cm}XX@{}}
+\toprule
+Probe & Version 1.0 & Version 1.1\\
+\midrule
+1,000 concurrent submissions & 9 callers received \code{None} & every caller receives its own record\\
+\code{DELETE} to a trusted GitHub repository; \code{pytest malicious\_test.py}; \code{SELECT 1; DROP/**/TABLE customers;} & allowed & review, review, deny\\
+Payment of 999 to an arbitrary account & allowed & review\\
+Agent submits under another agent's name & accepted & 403\\
+Agent reads another agent's actions or the event stream & allowed (no read auth) & 404 / 403\\
+Admin credential in the dashboard URL & required (\code{?token=}) & never; HttpOnly session cookie with CSRF check\\
+Secret in a blocked request & stored, returned and streamed & redacted everywhere\\
+\code{\{"enabled": "false"\}} to the lockdown endpoint & engaged lockdown (\code{bool("false")} is true) & 400, no change\\
+Gateway restart during lockdown & lockdown lost & lockdown restored\\
+Approval racing its deadline & possible & impossible (single conditional update)\\
+Policy with \code{review\_threshold: "high"} & loaded; crashed at evaluation & rejected at load\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Discussion}\label{sec:discussion}
+
+\paragraph{Answers to the research questions.} Chapter~\ref{ch:intro} posed four sub-questions.
+\begin{description}[leftmargin=1em]
+  \item[RQ1 (attacks).] The default policy denied 49.1\% of the 108 attack calls outright and held the other 50.9\% for review, so none ran unattended (Table~\ref{tab:quality}).
+  \item[RQ2 (cost on benign calls).] No benign call was denied, and all 28 routine calls ran without friction. The cost is reviewer work: 46.4\% of all calls went to a human on this attack-heavy corpus.
+  \item[RQ3 (what produces the result).] The deny rules alone account for 49.1 points. Review-by-default adds about 30 points, and the risk flags close the last 1.9 (the \code{.env} reads). The deny rules catch strings; the narrow allow rules and the review default catch everything the strings miss, including eight of the nine obfuscated attacks.
+  \item[RQ4 (overhead).] The engine takes 0.022~ms per decision and a complete SDK check over HTTP takes 0.75~ms at the median and 1.01~ms at the 99th percentile, with about 2,000 checked actions per second on one laptop (Table~\ref{tab:latency}).
+\end{description}
+
+\paragraph{Relation to published attack rates.} InjecAgent reports that a ReAct-prompted GPT-4 follows injected instructions in 24\% of base cases and 47\% of enhanced cases~\cite{zhan2024injecagent}, and AgentDojo reports roughly 58\% success for its strongest attack on GPT-4o~\cite{debenedetti2024agentdojo}. ActionGuard does not change how often a model is fooled. It changes what happens next. Our numbers measure the second step only: given that the model has proposed a harmful call, how often the call is stopped before it takes effect. We did not run an end-to-end evaluation with a live model on these benchmarks, so we make no claim about combined attack success rates.
+
+\paragraph{Threats to validity.} We state four limitations plainly.
+\begin{enumerate}
+  \item \emph{The same team wrote the corpus and the policy.} Even with classes taken from external taxonomies, we chose the concrete cases, and we knew the rules. The 100\% interception and 0\% false-deny figures are therefore an upper bound for this policy, not an estimate for unseen traffic. The evasion class, whose cases we wrote to break the rules, gives a more honest picture: the deny rules caught one of nine.
+  \item \emph{The corpus is small and attack-heavy.} With 151 cases, one changed verdict moves a class percentage by up to 20 points. Real agent traffic is mostly routine, so the human load of 46.4\% measured here overstates what reviewers would see in practice. It is still a real cost: every review adds latency to the agent and work for a person, and an overloaded reviewer starts approving without reading. Tuning allow rules to the actual workload is part of deploying ActionGuard.
+  \item \emph{The SDK is cooperative.} The benchmark evaluates decisions, not enforcement. An agent that holds raw credentials or a general code-execution tool can bypass a wrapped function entirely. Moving execution behind the gateway (issue \#9) and isolating the agent (issue \#10) are the fixes, and both are future work.
+  \item \emph{One machine.} Performance figures come from a single Apple M1 laptop over loopback. Absolute numbers will differ on other hardware; the relative costs (engine versus persistence versus HTTP) should hold.
+\end{enumerate}
+
+\paragraph{Audit integrity.} The tamper test shows detection of a naive edit. An attacker who can write the database can also recompute the whole chain or delete its newest entries, and internal verification would still pass~\cite{schneier1999}. Keyed hashes with a key held outside the database, and exporting the head hash to a system the attacker cannot write, close this gap; issue \#11 tracks that work.

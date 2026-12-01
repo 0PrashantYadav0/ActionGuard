@@ -1,0 +1,59 @@
+\chapter{Conclusion and Future Scope}\label{ch:conclusion}
+
+\section{Conclusion}
+
+We set out to answer one question: can an organisation enforce a deterministic, auditable policy on every action an AI agent attempts, regardless of which model or prompt produced it? For tools that are wrapped by the SDK, the answer from this project is yes, at a cost of under a millisecond per action.
+
+ActionGuard places a policy enforcement point in front of each protected tool and a policy decision point in a local gateway. The gateway evaluates the tool name and arguments against a declarative policy and an additive risk score, and returns allow, deny or review. Review holds the call until an authenticated reviewer decides, and an unanswered request expires and is treated as denied. A kill switch and a per-principal rate limit sit in front of the rules. Every decision is written to a hash-chained ledger, with secrets removed before anything is stored or shown.
+
+In the last phase of the project we fixed the eight high-priority defects that our own security review had found. Identity now comes from per-principal credentials instead of a name the agent chooses. Lockdown survives restarts and revokes pending approvals. Approval deadlines are enforced inside the database update. Invalid policies are rejected at load time and every decision records the digest of the policy that made it. Secrets are redacted. The default policy no longer allows actions whose effects are broader than they look. The project now builds as a Python package, and its 59 tests run in CI on four Python versions.
+
+On a labelled benchmark of 151 tool calls built from published attack taxonomies, the default policy intercepted all 108 attacks, let all 28 routine calls through and denied no benign call. The ablation study showed where that result comes from. Deny rules alone stopped 49\% of attacks; the review default and narrow allow rules supplied most of the rest. Obfuscated commands defeated the deny patterns in eight of nine cases and were still intercepted only because nothing allowed them. Table~\ref{tab:objectives} maps these results to the objectives in Chapter~\ref{ch:intro}.
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Objectives and how they were met.}
+\label{tab:objectives}
+\begin{tabularx}{\linewidth}{@{}p{4.6cm}X@{}}
+\toprule
+Objective & Result\\
+\midrule
+Mediate every protected tool call & SDK decorator checks each call before the body runs; fails closed when the gateway is unreachable or answers with anything unexpected\\
+Declarative, explainable policy & JSON rules with four effects and additive risk; each verdict lists the rules that fired; full validation and a digest per policy\\
+Human approval for high-impact actions & Review verdict, reviewer role, atomic deadline, background expiry, revocation on lockdown\\
+Operational controls & Persisted kill switch; rate limit keyed on the authenticated principal\\
+Tamper-evident record & SHA-256 hash chain; a direct database edit was detected at the exact entry\\
+Low overhead & 0.022~ms engine median; 0.75~ms end to end; about 2,000 actions/s\\
+Evaluated against known attacks & 151-case benchmark across 10 attack classes, with ablations and stated limits\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Limitations}
+
+\begin{itemize}
+  \item \textbf{Cooperative enforcement.} The SDK protects the functions it wraps. An agent that holds raw credentials, a shell or a general code-execution tool can act without asking the gateway.
+  \item \textbf{Pattern matching.} Deny rules are regular expressions over argument text. They do not parse shell or SQL, so obfuscation defeats them; the design relies on the review default to catch what the patterns miss.
+  \item \textbf{Reviewer load.} Review is only as good as the person reviewing. On our attack-heavy corpus 46\% of calls needed a human, and in real use poorly tuned allow rules would produce alert fatigue.
+  \item \textbf{Audit integrity.} The hash chain is unkeyed and its head is not anchored outside the database, so an attacker with write access can rebuild it.
+  \item \textbf{Scale.} One SQLite file behind one lock serialises the gateway at about 2,000 actions per second, and the rate limiter lives in process memory.
+  \item \textbf{Evaluation.} The benchmark measures decisions on a corpus we wrote; it does not measure end-to-end attack success with a live model.
+\end{itemize}
+
+\section{Future scope}
+
+The remaining issues from our security review define the next steps, and we have scoped each one.
+
+\begin{enumerate}
+  \item \textbf{Gateway-owned execution (issue \#9).} Move tool execution into the gateway, behind a registry of tools with argument schemas. The gateway would hold the downstream credentials, bind each approval to the caller, tool, argument digest and policy version, and record execution outcomes, including uncertain ones after a crash.
+  \item \textbf{Isolated reference deployment (issue \#10).} Run the agent in a container or network namespace whose only route to protected services is the gateway, with a workspace-read adapter that resists path traversal and symlink escapes. This removes the cooperative-SDK limitation for the tools it covers.
+  \item \textbf{Authenticated audit checkpoints (issue \#11).} Replace the plain hash with an HMAC whose key is held outside SQLite, export signed checkpoints of the chain head, and reconcile the mutable action table against the ledger, following the approach of Schneier and Kelsey~\cite{schneier1999} and Crosby and Wallach~\cite{crosby2009}.
+  \item \textbf{Reliable live updates (issue \#12).} Give events ordered identifiers so the dashboard can resume after a disconnect, and paginate history and pending approvals.
+  \item \textbf{Semantic checks.} Parse shell commands and SQL into syntax trees before matching, so that \code{r''m -rf} and \code{DR/**/OP TABLE} are recognised for what they are.
+  \item \textbf{Live-model evaluation.} Run ActionGuard under the AgentDojo and InjecAgent harnesses~\cite{debenedetti2024agentdojo,zhan2024injecagent} with real models, to measure end-to-end attack success and the utility cost of review.
+  \item \textbf{Protocol integration.} Offer ActionGuard as a proxy for Model Context Protocol servers~\cite{mcp2025security}, so that any MCP-capable agent is mediated without code changes.
+  \item \textbf{Policy assistance with human sign-off.} Suggest allow rules from observed, approved traffic to reduce reviewer load, keeping a person responsible for every rule change.
+\end{enumerate}
+
+Each of these keeps the property this project was built around: the decision about what an agent may do is made by deterministic code and an accountable human, not by the model that was asked to do it.

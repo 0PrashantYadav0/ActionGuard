@@ -25,7 +25,7 @@ Follows the structure of IEEE 829 / ISO/IEC/IEEE 29119-3 (test plan, test-case s
 | **Performance** | Engine and end-to-end latency | `timeit` and repeated SDK calls | §7 |
 
 **Entry criteria:** code complete; policy file valid; Python ≥ 3.10.
-**Exit criteria:** all 16 automated tests pass; all system and security cases pass or have a logged defect; NFR-1 is met.
+**Exit criteria:** all automated tests pass (16 in version 1.0; 59 in version 1.1, see §10); all system and security cases pass or have a logged defect; NFR-1 is met.
 
 ## 3. Test environment
 
