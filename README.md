@@ -16,11 +16,11 @@ score. Every decision goes into a tamper-evident (hash-chained) audit log.
 
 ![Dashboard](docs/images/dashboard.png)
 
-## Quick start (no installs: Python 3.10+ standard library only)
+## Quick start (Python 3.10+; the core has no third-party dependencies)
 
 ```bash
-python3 -m actionguard                 # terminal 1: gateway + dashboard on :8700
-# open the printed URL: http://127.0.0.1:8700/?token=demo-admin-token
+python3 -m actionguard --demo          # terminal 1: gateway + dashboard on :8700 (demo policy, PUBLIC demo tokens)
+# open http://127.0.0.1:8700/ and sign in with demo-admin-token
 
 python3 demo/run_demo.py               # terminal 2: 6 attack/defence scenarios, Enter between each
 python3 demo/run_demo.py --auto        # same, unattended (a simulated reviewer answers approvals)
@@ -28,10 +28,18 @@ python3 demo/run_demo.py --scenario 2  # just one scenario
 
 python3 demo/tamper.py                 # edit the audit DB behind ActionGuard's back,
                                        # then click "Verify audit chain" in the dashboard
-python3 -m unittest discover -s tests -v   # 16 tests
+python3 -m unittest discover -s tests -v   # 58 tests
+python3 eval/benchmark.py              # labelled benchmark: detection, false positives, latency
 ```
 
+Or install it: `pip install .` gives an `actionguard` command (`pip install '.[demo]'` adds the optional Claude demo).
+
 To start the demo again from a clean slate, stop the gateway and run `rm actionguard.db`.
+
+`--demo` is for local demonstrations only. Outside a demo the gateway refuses to start without a
+credentials file: `python3 -m actionguard --principals principals.json` (format in
+[docs/08-user-manual.md](docs/08-user-manual.md) §2). The shipped default policy is deliberately
+conservative: tests, SQL and anything outside narrow allow-lists go to a human.
 
 ### Demo scenarios
 
@@ -47,7 +55,7 @@ To start the demo again from a clean slate, stop the gateway and run `rm actiong
 ### Optional: a real LLM agent
 
 ```bash
-pip install anthropic && export ANTHROPIC_API_KEY=...
+pip install '.[demo]' && export ANTHROPIC_API_KEY=...
 python3 demo/claude_agent.py
 ```
 
@@ -58,9 +66,10 @@ first and use this one as the closer.
 ## Integrating with your own agent
 
 ```python
+import os, subprocess
 from actionguard import Guard, Blocked
 
-guard = Guard(agent="devops-bot", url="http://127.0.0.1:8700")
+guard = Guard(agent="devops-bot", url="http://127.0.0.1:8700", token=os.environ["ACTIONGUARD_TOKEN"])
 
 @guard.protect()                      # tool name defaults to the function name
 def run_shell(command: str) -> str:
@@ -72,35 +81,42 @@ except Blocked as e:
     print(e)                          # tell the LLM it was blocked and why
 ```
 
-If the gateway can't be reached, the SDK fails closed and raises `Blocked`.
+If the gateway can't be reached or answers with anything unexpected, the SDK fails closed and raises
+`Blocked`. A call held for review waits at most `max_wait` seconds (default 300). The function runs
+on a private copy of the arguments that were checked, so changing them during review has no effect.
 
 ## Repository layout
 
 | Path | What it is |
 |------|------------|
-| `actionguard/engine.py` | Policy engine: rule matching, risk scoring, rate limit, kill switch |
-| `actionguard/store.py` | SQLite action store + hash-chained audit ledger |
-| `actionguard/server.py` | HTTP API, server-sent events, admin auth |
+| `actionguard/engine.py` | Policy validation, rule matching, risk scoring, rate limit, kill switch |
+| `actionguard/store.py` | SQLite action store, settings (lockdown), hash-chained audit ledger |
+| `actionguard/server.py` | HTTP API, credentials and roles, browser sessions, server-sent events, expiry worker |
 | `actionguard/sdk.py` | Client SDK (`Guard`, `@protect`, `Blocked`) |
-| `policies/default.json` | 20-rule example policy |
-| `dashboard/index.html` | Single-file live console |
+| `actionguard/redact.py` | Removes secrets from arguments before they are stored or shown |
+| `actionguard/policies/` | `default.json` (conservative) and `demo.json` (used only with `--demo`) |
+| `actionguard/dashboard.html` | Single-file live console |
 | `demo/` | Scripted scenarios, mock tools, tamper script, optional Claude agent |
-| `tests/` | Unit + integration tests |
+| `eval/` | Labelled benchmark of agent tool calls and its runner |
+| `tests/` | Unit, integration and regression tests |
 | `docs/` | Synopsis, SRS, architecture, API/policy spec, threat model, test plan, project plan, market analysis, user manual |
-| `presentation/` | Final-review slide deck |
+| `report/` | B.Tech project report (LaTeX) |
+| `presentation/` | Final-review slide deck and viva notes |
 
 ## API summary
 
-| Method | Path | Auth | Purpose |
+| Method | Path | Role | Purpose |
 |--------|------|------|---------|
-| POST | `/v1/actions` | — | Submit an action → verdict (`allowed` / `denied` / `pending`) |
-| GET | `/v1/actions/{id}` | — | Poll an action (the SDK uses this while waiting for review) |
-| GET | `/v1/actions?status=` | — | List actions |
-| POST | `/v1/actions/{id}/approve` \| `/reject` | admin | Human decision |
-| POST | `/v1/lockdown` | admin | Kill switch on/off |
+| POST | `/v1/actions` | agent | Submit an action → verdict (`allowed` / `denied` / `pending`) |
+| GET | `/v1/actions/{id}` | agent (own), reviewer | Poll an action (the SDK uses this while waiting for review) |
+| GET | `/v1/actions?status=&limit=&before=` | agent (own), reviewer | List actions |
+| POST | `/v1/actions/{id}/approve` \| `/reject` | reviewer | Human decision (fails if overdue, revoked or in lockdown) |
+| POST | `/v1/lockdown` | admin | Kill switch on/off (`{"enabled": true}`); persisted; revokes pending approvals |
 | POST | `/v1/policy/reload` | admin | Hot-reload the policy file (the old one is kept if the new one is invalid) |
-| GET | `/v1/stats`, `/v1/policy`, `/v1/audit/verify`, `/v1/health` | — | Dashboard data |
-| GET | `/v1/events` | — | Server-sent event stream |
+| POST | `/v1/principals/reload` | admin | Reload credentials (revocation) |
+| GET | `/v1/stats`, `/v1/policy`, `/v1/audit/verify`, `/v1/events` | reviewer | Dashboard data |
+| POST | `/v1/session`, `/v1/session/logout` | — | Dashboard sign-in with a reviewer/admin token → HttpOnly cookie |
+| GET | `/v1/health` | — | Liveness |
 
-The admin token comes from `ACTIONGUARD_ADMIN_TOKEN` (default `demo-admin-token`). Agents never
-hold it, so an agent can't approve its own request. Full details are in `docs/03-api-and-policy-spec.md`.
+Agents never hold reviewer or admin credentials, so an agent can't approve its own request.
+Full details, including what changed in 1.1, are in `docs/03-api-and-policy-spec.md`.

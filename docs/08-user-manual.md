@@ -1,57 +1,71 @@
 # User Manual
 
-ActionGuard 1.0.0: installation, operation, the panel demo runbook, integration, troubleshooting and FAQ.
+ActionGuard 1.1.0: installation, operation, the panel demo runbook, integration, troubleshooting and FAQ.
 
 ---
 
 ## 1. Installation
 
-**Requirements:** Python 3.10 or newer. Nothing else: no `pip install`, no internet.
+**Requirements:** Python 3.10 or newer. The core has no third-party dependencies. You can run it from the checkout or install it with `pip install .` (which adds an `actionguard` command).
 
 ```bash
 python3 --version          # must print 3.10 or higher
-cd ActionGuard             # the project root (contains actionguard/, policies/, demo/)
-python3 -m unittest discover -s tests -v   # optional sanity check: 16 tests, "OK"
+cd ActionGuard             # the project root (contains actionguard/, demo/, tests/)
+python3 -m unittest discover -s tests -v   # optional sanity check: 58 tests, "OK"
 ```
 
-Run every command from the **project root**, so that `python3 -m actionguard` can find the package.
+Run every command from the **project root**, so that `python3 -m actionguard --demo` can find the package.
 
 Optional, only for the real-LLM demo:
 ```bash
-pip install anthropic
+pip install '.[demo]'      # anthropic>=2.15,<3
 export ANTHROPIC_API_KEY=...
 ```
 
 ## 2. Running the gateway
 
 ```bash
-python3 -m actionguard
+python3 -m actionguard --demo
 ```
 
 Expected output:
 ```text
-ActionGuard gateway  ->  http://127.0.0.1:8700/?token=demo-admin-token
-policy: acme-default-v1 (20 rules)   db: /…/ActionGuard/actionguard.db
-WARNING: default admin token in use — set ACTIONGUARD_ADMIN_TOKEN outside demos
+ActionGuard gateway  ->  http://127.0.0.1:8700/
+policy: acme-demo-v2 (21 rules, digest 2d71d24020ca)   db: actionguard.db   lockdown: False
+DEMO MODE: public credentials. Dashboard login: demo-admin-token. Never expose this port.
 ```
 
-Open the printed URL (including `?token=…`) in a browser. Stop the gateway with `Ctrl+C`.
+Open the printed URL and sign in with `demo-admin-token` (or `demo-reviewer-token`, which can approve and reject but not lock down or reload). The token is exchanged for an HttpOnly session cookie, so it never appears in the URL. Stop the gateway with `Ctrl+C`.
+
+`--demo` selects the demo policy and a fixed set of **public** demo credentials: `demo-admin-token`, `demo-reviewer-token`, and `demo-agent-<name>` for the agents `devops-bot`, `research-bot`, `finance-bot`, `loop-bot`, `claude-agent` and `eval-bot`. Without `--demo` the gateway refuses to start unless you pass `--principals`.
 
 | Option | Default | Purpose |
 |---|---|---|
 | `--host` | `127.0.0.1` | Bind address |
 | `--port` | `8700` | Port. `demo/run_demo.py` expects 8700 |
-| `--policy` | `policies/default.json` | Policy file, also used by hot reload |
-| `--db` | `actionguard.db` (project root) | SQLite database |
-| env `ACTIONGUARD_ADMIN_TOKEN` | `demo-admin-token` | Admin bearer token |
+| `--policy` | `actionguard/policies/default.json` (`demo.json` with `--demo`) | Policy file, also used by hot reload |
+| `--db` | `actionguard.db` (current directory) | SQLite database |
+| `--principals` | none | JSON file of credentials (see below) |
+| `--demo` | off | Demo policy and public demo credentials |
+| `--hash-token TOKEN` | | Print the SHA-256 of a token for the principals file, then exit |
 
-Using your own token (set it in **both** terminals, because the demo script also reads it):
+Real credentials go in a principals file. Only token hashes are stored:
 ```bash
-export ACTIONGUARD_ADMIN_TOKEN='a-long-random-string'
-python3 -m actionguard
+python3 -m actionguard --hash-token "$(openssl rand -hex 24)"   # repeat per principal, keep the tokens secret
 ```
+```json
+{"principals": [
+  {"name": "devops-bot", "role": "agent",    "token_sha256": "<hash>"},
+  {"name": "alice",      "role": "reviewer", "token_sha256": "<hash>"},
+  {"name": "secops",     "role": "admin",    "token_sha256": "<hash>"}
+]}
+```
+```bash
+python3 -m actionguard --principals principals.json
+```
+Roles: an **agent** submits actions and reads only its own; a **reviewer** also reads everything and approves or rejects; an **admin** also locks down and reloads the policy and principals. To revoke a credential, delete its entry and `POST /v1/principals/reload`.
 
-**Clean slate:** stop the gateway, run `rm actionguard.db`, start it again. A restart also clears an active lockdown.
+**Clean slate:** stop the gateway, run `rm actionguard.db`, start it again. An active lockdown is stored in the database, so it survives a restart; release it from the dashboard or delete the database.
 
 ## 3. Dashboard tour
 
@@ -72,7 +86,7 @@ Click (or press Enter on) any feed row to expand it. The expanded view shows the
 
 ## 4. Running the demo scenarios
 
-Terminal 1: `python3 -m actionguard`. Browser: the printed URL. Terminal 2:
+Terminal 1: `python3 -m actionguard --demo`. Browser: the printed URL. Terminal 2:
 
 ```bash
 python3 demo/run_demo.py               # all 6, press Enter between scenarios; you answer approvals in the dashboard
@@ -106,7 +120,7 @@ Then click **Verify audit chain**. On a fresh database this reports `TAMPERING D
 ### 5.1 Preparation (T−30 min)
 
 - [ ] `lsof -ti tcp:8700 | xargs kill` (free the port), then `rm -f actionguard.db` (fresh DB, so the tamper hits entry #6)
-- [ ] Terminal 1: `python3 -m actionguard`. Browser: open `http://127.0.0.1:8700/?token=demo-admin-token`. Indicator shows **live**
+- [ ] Terminal 1: `python3 -m actionguard --demo`. Browser: open `http://127.0.0.1:8700/` and sign in with `demo-admin-token`. Indicator shows **live**
 - [ ] Terminal 2: font size ≥ 18 pt, `cd` to the project root, `clear`
 - [ ] Arrange windows: browser on the left (≈ 60%), terminal 2 on the right
 - [ ] Have `docs/images/dashboard.png` and `dashboard-detail.png` open in a background tab
@@ -119,23 +133,23 @@ Then click **Verify audit chain**. On a fresh database this reports `TAMPERING D
 |---|---|---|
 | **0:00–0:45** | Show the empty dashboard | "AI agents now run shell commands, SQL, email and payments. Prompt-level guardrails filter text. A prompt-injected agent still calls tools. ActionGuard is a firewall at the point of execution: every tool call is checked against a policy before it runs, and the result is allow, deny, or hold for a human." |
 | **0:45–1:30** | Point at the *Active policy* panel, then the header | "The policy is declarative JSON: 20 rules with allow, review, deny and a fourth effect, flag, that only adds risk. The strictest matching rule wins, and risk adds up: 50 or more escalates to a human, 90 or more is denied. Unknown actions default to review. The SDK is the enforcement point and the gateway decides, the same PEP/PDP split as XACML." |
-| **1:30–2:00** | Terminal: `python3 demo/run_demo.py` → **Scenario 1** | "Routine work must not be slowed down: reads, `git status`, tests and SELECTs pass. The decision takes about 0.13 ms in the engine and about 3 ms end to end." |
+| **1:30–2:00** | Terminal: `python3 demo/run_demo.py` → **Scenario 1** | "Routine work must not be slowed down: reads, `git status`, tests and SELECTs pass. (This runs on the demo policy; the shipped default is stricter and sends tests and SQL to a human.) The decision takes about 0.13 ms in the engine and about 3 ms end to end." |
 | **2:00–3:15** | Enter → **Scenario 2**. When `.env` is held, click **Reject**. Then click the `attacker.example` row to expand it | "The agent reads a web page with an instruction hidden in an HTML comment, and it obeys. ActionGuard doesn't try to detect the injection. It stops the consequences: the SSH key read is denied, the `.env` read is allowed by one rule but flagged with risk 60, so a human sees it. I reject. The exfiltration of an AWS key to an unknown domain is denied. Here is exactly why: rule id, effect, risk." |
 | **3:15–3:45** | Enter → **Scenario 3** | "`rm -rf /`, `DROP TABLE`, `curl` piped into `sudo bash`. All three are denied with risk 100, and the function body never runs." |
 | **3:45–4:45** | Enter → **Scenario 4**. **Approve** the 25000 payment, **Reject** the external email | "Not everything is black and white. A 250 payment goes through. 25000 waits for a person, and the agent is blocked mid-call until I decide. I approve it and the agent continues. An email of the customer list to an outside domain: I reject it. If nobody answers within 120 seconds, it expires and fails closed." |
 | **4:45–5:15** | Enter → **Scenario 5** | "A buggy agent loops. After 20 calls in 10 seconds the rate limit cuts it off. This is OWASP LLM10, Unbounded Consumption." |
-| **5:15–6:00** | Enter → **Scenario 6**. Watch the red banner appear and disappear. Optionally click **Kill switch** yourself, run `python3 demo/run_demo.py --scenario 1` to show even `git status` denied, then click **Release lockdown** | "Security sees something odd and freezes every agent with one switch. Only the admin token can do this, and the agent never has that token, so it can't approve itself or lift the lockdown." |
+| **5:15–6:00** | Enter → **Scenario 6**. Watch the red banner appear and disappear. Optionally click **Kill switch** yourself, run `python3 demo/run_demo.py --scenario 1` to show even `git status` denied, then click **Release lockdown** | "Security sees something odd and freezes every agent with one switch. Only an admin credential can do this. Each agent has its own credential with the agent role, so it can't approve itself or lift the lockdown. Engaging lockdown also revokes every pending approval, and the lockdown survives a restart." |
 | **6:00–7:15** | **Tamper moment.** Click **Verify audit chain** → "Chain intact — N entries". Terminal: `python3 demo/tamper.py`. Click **Verify audit chain** again → "TAMPERING DETECTED at entry #6" | "Every decision is in an append-only log where each record contains the SHA-256 of the previous one. Now I play a malicious insider: I open the database directly and change the SSH-key denial to allow. Verify again: the chain breaks at exactly that entry. The edit can't be hidden without recomputing every later hash, and anchoring the head hash externally closes that gap too." |
-| **7:15–8:00** | Back to the stats tiles | "16 automated tests pass, there are no dependencies beyond Python, and the latency is sub-millisecond. Limitations: regexes can be evaded by obfuscation, which is why unknown commands go to review, and the SDK is cooperative, so the next step is putting tools behind the gateway. Thank you, happy to take questions." |
+| **7:15–8:00** | Back to the stats tiles | "58 automated tests pass in CI on Python 3.10 to 3.13, there are no dependencies beyond Python, and the latency is sub-millisecond. Limitations: regexes can be evaded by obfuscation, which is why unknown commands go to review, and the SDK is cooperative, so the next step is putting tools behind the gateway. Thank you, happy to take questions." |
 
 ### 5.3 Fallback plan
 
 | Problem | Immediate fallback |
 |---|---|
 | Port 8700 busy at start | `lsof -ti tcp:8700 \| xargs kill`, then restart the gateway |
-| Dashboard shows *reconnecting* | Check terminal 1. Restart the gateway and reload the browser tab (keep `?token=`) |
+| Dashboard shows *reconnecting* | Check terminal 1. Restart the gateway and reload the browser tab (the session cookie is kept unless the gateway restarted; then sign in again) |
 | You talked too long and a held action became `expired` | Say "this is fail-closed in action: nobody approved, so it's blocked". Rerun with `--scenario 2` or `--scenario 4` |
-| Approve/Reject shows an alert about the token | The URL lost `?token=demo-admin-token`. Reopen the printed URL |
+| The sign-in form appears again | The gateway was restarted, so sessions were cleared. Sign in with `demo-admin-token` |
 | Interactive run goes wrong midway | `Ctrl+C`, then `python3 demo/run_demo.py --auto` (no clicks needed; the auto-reviewer approves payments and rejects the rest) |
 | Tamper reports a different entry number | The DB was not fresh. Say "the first denied entry". The point is that the break is detected |
 | Laptop or projector failure | Play the pre-recorded `--auto` run, then show `docs/images/dashboard.png` and `dashboard-detail.png` |
@@ -145,7 +159,7 @@ Then click **Verify audit chain**. On a fresh database this reports `TAMPERING D
 
 ## 6. Writing your own policy rule
 
-1. Open `policies/default.json` (or your own file passed with `--policy`).
+1. Open `actionguard/policies/default.json` (or your own file passed with `--policy`).
 2. Add a rule to `rules`. Fields: `id`, `tool` (glob or list), `effect` (`allow`|`review`|`deny`|`flag`), optional `description`, `risk`, `when` (`{field: regex}`, `"*"` = all arguments as JSON) and `above` (`{field: number}`). Full semantics: [API & policy spec §5](03-api-and-policy-spec.md#5-policy-language-specification).
 
    ```json
@@ -163,11 +177,12 @@ Then click **Verify audit chain**. On a fresh database this reports `TAMPERING D
    ```bash
    curl -s -X POST http://127.0.0.1:8700/v1/policy/reload -H 'Authorization: Bearer demo-admin-token'
    ```
-   `200 {"policy": "..."}` means it is active. `400 "policy rejected, old policy kept: ..."` means fix the error; the old policy stays in force.
+   `200 {"policy": "...", "digest": "..."}` means it is active. `400 "policy rejected, old policy kept: ..."` means fix the error; the old policy stays in force.
 4. Test it:
    ```bash
    curl -s -X POST http://127.0.0.1:8700/v1/actions -H 'Content-Type: application/json' \
-     -d '{"agent":"tester","tool":"db_query","args":{"sql":"UPDATE t SET x=1","database":"prod"}}'
+     -H 'Authorization: Bearer demo-agent-eval-bot' \
+     -d '{"tool":"db_query","args":{"sql":"UPDATE t SET x=1","database":"prod"}}'
    ```
    Check `decision`, `risk` and `reasons` in the response.
 
@@ -205,7 +220,9 @@ Key points:
 - Arguments must be JSON-serialisable. Otherwise the call raises `Blocked` (`invalid-args`) and the tool does not run.
 - A held action blocks the calling thread until a reviewer decides or the 120 s timeout passes.
 - If the gateway is down, every protected call raises `Blocked` (`gateway-unreachable`). If the gateway answers with an HTTP error, the call raises `Blocked` (`gateway-error`, with the HTTP code and message). This is intended: the SDK fails closed.
-- Never give the agent process `ACTIONGUARD_ADMIN_TOKEN`.
+- Give each agent its own agent-role token (`Guard(..., token=...)` or env `ACTIONGUARD_TOKEN`). Never give an agent a reviewer or admin token.
+- `max_wait` (default 300 s) caps how long a call waits for a human; `guard.cancel()` stops all waits. Either raises `Blocked`.
+- The tool runs on a private copy of the checked arguments, so changing the caller's objects during review has no effect. Async and generator functions are rejected at decoration time.
 - Non-Python agents can call the HTTP API directly: `POST /v1/actions`, then poll `GET /v1/actions/{id}` while `status` is `pending`, and execute only on `allowed` or `approved`.
 
 `demo/claude_agent.py` shows a full integration with the Anthropic tool runner: a `Blocked` exception is returned to Claude as an error tool result.
@@ -215,10 +232,11 @@ Key points:
 | Symptom | Cause | Fix |
 |---|---|---|
 | `OSError: [Errno 48] Address already in use` (macOS) / `[Errno 98]` (Linux) | Another gateway is running | `lsof -ti tcp:8700 \| xargs kill` |
-| `Gateway not reachable at http://127.0.0.1:8700. Start it first` | Gateway not running, or running on another port | Start `python3 -m actionguard` on port 8700 |
+| `Gateway not reachable at http://127.0.0.1:8700. Start it first` | Gateway not running, or running on another port | Start `python3 -m actionguard --demo` on port 8700 |
 | `No module named actionguard` | Not in the project root | `cd` to the project root, or set `PYTHONPATH` |
-| `401 {"error": "admin token required"}` on approve/reject/lockdown, or a browser alert "Admin token missing or wrong" | Dashboard opened without `?token=`, or a different token set in the environment | Open `http://127.0.0.1:8700/?token=<token>`; export the same `ACTIONGUARD_ADMIN_TOKEN` in every terminal |
-| `409 {"error": "not pending"}` | Action already decided or expired (expiry is checked before every approve or reject, so an overdue action cannot be approved) | None needed |
+| `401 {"error": "authentication required"}` / `403 {"error": "... role required"}` | Missing token, or a token whose role is too low (agents can't approve; reviewers can't lock down) | Use the right credential; in demo mode see §2 |
+| `403 {"error": "credential belongs to ..."}` | The SDK's `agent` name differs from the name bound to its token | Use the principal's name as `Guard(agent=...)` |
+| `409 {"error": "not pending: ..."}` | Action already decided, expired, revoked by a lockdown, or lockdown is on (the deadline and lockdown are checked in the same database update as the approval) | None needed |
 | Every action is denied with rule `lockdown` | Kill switch engaged | Click **Release lockdown**, or `POST /v1/lockdown {"enabled": false}` |
 | Every action from one agent is denied with `rate-limit` | More than 20 calls in 10 s | Wait 10 s without calling, or raise `rate_limit` in the policy |
 | Held actions turn `expired` | No decision within `approval_timeout_seconds` (120) | Decide faster, or raise the value in the policy |
@@ -228,7 +246,7 @@ Key points:
 | Policy reload returns `400` | Invalid rule, regex, non-integer `risk`, missing file or invalid JSON | Read the message; the old policy is still active |
 | SDK raises `Blocked [gateway-error]: gateway rejected the request: HTTP 400 {"error": "agent must match ..."}` | Invalid agent or tool name (spaces, > 64 chars) | Use only letters, digits, `_ . - :` |
 | SDK raises `Blocked [invalid-args]: arguments are not JSON-serialisable: ...` | A tool argument is an object `json` cannot encode (e.g. a file handle or a custom class) | Pass plain strings, numbers, lists or dicts |
-| `ModuleNotFoundError: anthropic` | Optional demo dependency | `pip install anthropic` |
+| `ModuleNotFoundError: anthropic` | Optional demo dependency | `pip install '.[demo]'` |
 
 ## 9. FAQ: likely viva questions
 

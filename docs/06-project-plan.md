@@ -34,9 +34,9 @@ flowchart LR
 
 | Increment | Delivered modules | Exit test |
 |---|---|---|
-| I1 | `engine.py`, `policies/default.json` | `EngineTests` (11) pass |
+| I1 | `engine.py`, `actionguard/policies/default.json` | `EngineTests` (11) pass |
 | I2 | `store.py`, `server.py`, `sdk.py` | `GatewayTests` (5) pass |
-| I3 | `dashboard/index.html`, `demo/run_demo.py`, `demo/mock_tools.py`, `demo/tamper.py` | All 6 scenarios run with `--auto`; tampering detected |
+| I3 | `actionguard/dashboard.html`, `demo/run_demo.py`, `demo/mock_tools.py`, `demo/tamper.py` | All 6 scenarios run with `--auto`; tampering detected |
 | I4 | Auth, expiry, input limits, `demo/claude_agent.py`, `docs/` | All 16 tests pass; system tests TC-16 to TC-30 pass; defects found in review fixed and re-tested (TC-31) |
 
 ---
@@ -153,7 +153,7 @@ Probability (P) and impact (I) are scored 1 (low) to 3 (high). Score = P × I.
 
 ### 5.1 Size
 
-Measured with `wc -l actionguard/*.py demo/*.py dashboard/index.html tests/*.py` (physical lines, including comments and blank lines):
+Measured with `wc -l actionguard/*.py demo/*.py actionguard/dashboard.html tests/*.py` (physical lines, including comments and blank lines):
 
 | File | Lines |
 |---|---|
@@ -167,7 +167,7 @@ Measured with `wc -l actionguard/*.py demo/*.py dashboard/index.html tests/*.py`
 | `demo/mock_tools.py` | 56 |
 | `demo/run_demo.py` | 167 |
 | `demo/tamper.py` | 16 |
-| `dashboard/index.html` | 272 |
+| `actionguard/dashboard.html` | 272 |
 | `tests/test_actionguard.py` | 197 |
 | **Total** | **1346** |
 
@@ -242,7 +242,7 @@ Fill in the owner of each package. The panel may ask who built what.
 | Work package | Owner(s) | Responsibilities |
 |---|---|---|
 | Project lead / PM | `<assign>` | Schedule, risk register, integration, reviews |
-| Policy engine & security | `<assign>` | `engine.py`, `policies/default.json`, threat model |
+| Policy engine & security | `<assign>` | `engine.py`, `actionguard/policies/default.json`, threat model |
 | Backend & SDK | `<assign>` | `server.py`, `store.py`, `sdk.py` |
-| Front end & demo | `<assign>` | `dashboard/index.html`, `demo/`, panel runbook |
+| Front end & demo | `<assign>` | `actionguard/dashboard.html`, `demo/`, panel runbook |
 | Testing & documentation | `<assign>` | `tests/`, `docs/` |
