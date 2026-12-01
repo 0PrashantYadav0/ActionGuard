@@ -569,5 +569,122 @@ class LockdownAndDeadlineTests(unittest.TestCase):
                 gw.close()
 
 
+# --- review findings on PR #20 ----------------------------------------------------------------
+class ReviewFindingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.t = TempGateway().start()
+        cls.port = cls.t.httpd.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.t.stop()
+        cls.t.tmp.cleanup()
+
+    def raw(self, method, path, body=b"", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, body, headers or {})
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return r.status, data
+
+    def test_stream_closes_after_logout(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", "/v1/session", json.dumps({"token": "tok-rev"}), {"Content-Type": "application/json"})
+        r = conn.getresponse()
+        r.read()
+        cookie = r.getheader("Set-Cookie").split(";")[0]
+        stream = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        stream.request("GET", "/v1/events", headers={"Cookie": cookie})
+        resp = stream.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.t.call("/v1/session/logout", {}, headers={"Cookie": cookie, "X-ActionGuard-CSRF": "1"})
+        self.t.call("/v1/actions", {"tool": "send_email", "args": {"to": "x@y.io", "body": "after logout"}},
+                    token="tok-bot1")
+        self.assertNotIn(b"after logout", resp.read())  # stream ends instead of delivering the action
+        stream.close()
+
+    def test_non_finite_numbers_rejected(self):
+        body = b'{"tool": "send_email", "args": {"n": NaN}}'
+        status, _ = self.raw("POST", "/v1/actions", body, {"Authorization": "Bearer tok-bot1",
+                                                           "Content-Type": "application/json"})
+        self.assertEqual(status, 400)
+
+    def test_huge_numbers_and_ids_do_not_crash(self):
+        code, a = self.t.call("/v1/actions", {"tool": "transfer_funds",
+                                              "args": {"amount": 10 ** 400, "to_account": "ACME-VENDOR-0001"}},
+                              token="tok-bot1")
+        self.assertEqual((code, a["status"]), (201, "pending"))
+        big = "9" * 30
+        self.assertEqual(self.t.call(f"/v1/actions/{big}", token="tok-rev")[0], 404)
+        self.assertEqual(self.t.call(f"/v1/actions/{big}/approve", {}, token="tok-rev")[0], 404)
+        self.assertEqual(self.t.call(f"/v1/actions?before={big}", token="tok-rev")[0], 400)
+        with self.assertRaises(PolicyError):
+            Policy({"review_threshold": 10 ** 400})
+
+    def test_deep_nesting_rejected(self):
+        args = {}
+        node = args
+        for _ in range(100):
+            node["x"] = {}
+            node = node["x"]
+        code, _ = self.t.call("/v1/actions", {"tool": "read_file", "args": args}, token="tok-bot1")
+        self.assertEqual(code, 400)
+        deep = b'{"tool": "read_file", "args": ' + b"[" * 5000 + b"]" * 5000 + b"}"
+        status, _ = self.raw("POST", "/v1/actions", deep, {"Authorization": "Bearer tok-bot1"})
+        self.assertEqual(status, 400)
+
+    def test_bad_lengths_and_limits(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.putrequest("POST", "/v1/actions")
+        conn.putheader("Content-Length", "-1")
+        conn.putheader("Authorization", "Bearer tok-bot1")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 400)
+        conn.close()
+        for q in ("limit=-1", "limit=0", "limit=5000", "limit=x"):
+            with self.subTest(q=q):
+                self.assertEqual(self.t.call(f"/v1/actions?{q}", token="tok-rev")[0], 400)
+
+    def test_tool_name_with_newline_rejected(self):
+        code, _ = self.t.call("/v1/actions", {"tool": "run_shell\n", "args": {}}, token="tok-bot1")
+        self.assertEqual(code, 400)
+
+    def test_failed_principals_reload_keeps_old_set(self):
+        gw = self.t.gw
+        tmp = Path(self.t.tmp.name) / "p2.json"
+        tmp.write_text(json.dumps({"principals": []}))
+        old, gw.principals_path = gw.principals, str(tmp)
+        original = gw.store.log_event
+        gw.store.log_event = lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("disk full"))
+        try:
+            self.assertEqual(self.t.call("/v1/principals/reload", {}, token="tok-root")[0], 400)
+            self.assertIs(gw.principals, old)
+        finally:
+            gw.store.log_event = original
+            gw.principals_path = None
+
+
+class SdkEdgeTests(unittest.TestCase):
+    def test_cancel_does_not_poison_later_calls(self):
+        g = StubGuard([act("pending"), act("pending"), act("approved")], max_wait=60)
+        g.cancel()  # nothing in progress: no effect
+        self.assertEqual(g.check("run_shell", command="ls")["status"], "approved")
+
+    def test_malformed_reasons_still_blocked(self):
+        for reasons in (None, ["x"], [{"effect": "deny"}]):
+            bad = {**act("denied"), "reasons": reasons}
+            with self.subTest(reasons=reasons), self.assertRaises(Blocked):
+                StubGuard([bad]).check("run_shell", command="ls")
+
+    def test_protocol_errors_fail_closed(self):
+        def boom():
+            raise http.client.IncompleteRead(b"")
+        with self.assertRaises(Blocked) as cm:
+            StubGuard([boom]).check("run_shell", command="ls")
+        self.assertEqual(cm.exception.action["status"], "gateway-unreachable")
+
+
 if __name__ == "__main__":
     unittest.main()

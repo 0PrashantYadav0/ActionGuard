@@ -13,6 +13,7 @@ This is cooperative enforcement: it protects the functions you wrap. An agent th
 raw capability (credentials, a shell) can still call it directly; see docs/04-threat-model.md.
 """
 import functools
+import http.client
 import inspect
 import json
 import os
@@ -27,7 +28,9 @@ STATUSES = {"allowed", "denied", "pending", "approved", "rejected", "expired", "
 class Blocked(Exception):
     def __init__(self, action):
         self.action = action
-        why = "; ".join(r["description"] for r in action.get("reasons", []) if r["effect"] != "allow")
+        reasons = action.get("reasons") if isinstance(action.get("reasons"), list) else []
+        why = "; ".join(str(r.get("description", "")) for r in reasons
+                        if isinstance(r, dict) and r.get("effect") != "allow")
         super().__init__(f"ActionGuard blocked {action.get('tool')} [{action.get('status')}]: {why}")
 
 
@@ -52,11 +55,15 @@ class Guard:
         self.poll_seconds = poll_seconds
         self.max_wait = max_wait  # overall limit on waiting for a human, in seconds
         self.on_pending = on_pending  # callback(action) when a human needs to look
-        self._cancel = threading.Event()
+        self._waits = set()  # one Event per approval wait in progress
+        self._waits_lock = threading.Lock()
 
     def cancel(self):
-        """Stop every approval wait in progress on this guard; those calls raise Blocked."""
-        self._cancel.set()
+        """Stop every approval wait in progress on this guard; those calls raise Blocked.
+        Later calls are not affected."""
+        with self._waits_lock:
+            for ev in self._waits:
+                ev.set()
 
     def _call(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
@@ -82,6 +89,9 @@ class Guard:
 
     def _check(self, tool, args):
         deadline = time.monotonic() + self.max_wait
+        cancelled = threading.Event()
+        with self._waits_lock:
+            self._waits.add(cancelled)
         try:
             action = self._valid(self._call("POST", "/v1/actions",
                                             {"agent": self.agent, "tool": tool, "args": args}), tool)
@@ -90,7 +100,7 @@ class Guard:
             while action["status"] == "pending":
                 if time.monotonic() >= deadline:
                     raise _local_block(tool, "approval-timeout", f"no human decision within {self.max_wait}s")
-                if self._cancel.wait(self.poll_seconds):
+                if cancelled.wait(self.poll_seconds):
                     raise _local_block(tool, "cancelled", "approval wait was cancelled")
                 action = self._valid(self._call("GET", f"/v1/actions/{action['id']}"), tool, action["id"])
         except urllib.error.HTTPError as e:
@@ -99,10 +109,13 @@ class Guard:
             except (ValueError, AttributeError):
                 detail = ""
             raise _local_block(tool, "gateway-error", f"gateway rejected the request: HTTP {e.code} {detail}") from e
-        except (urllib.error.URLError, OSError) as e:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             raise _local_block(tool, "gateway-unreachable", f"fail-closed: {e}") from e
         except ValueError as e:  # body was not JSON
             raise _local_block(tool, "invalid-response", "gateway returned an invalid response") from e
+        finally:
+            with self._waits_lock:
+                self._waits.discard(cancelled)
         if action["status"] in ("allowed", "approved"):
             return action
         raise Blocked(action)

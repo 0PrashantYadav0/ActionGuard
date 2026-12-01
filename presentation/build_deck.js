@@ -781,7 +781,7 @@ async function build() {
         { text: body, options: { fontSize: 12, color: K.muted } }], { x: x + 0.2, y: y + 0.88, w: w - 0.4, h: h - 0.98, paraSpaceAfter: 4 });
     }
     T(s, [{ text: "Every fix ships with a regression test: ", options: { bold: true, color: K.ink } },
-      { text: "42 new tests · CI green on Python 3.10, 3.11, 3.12 and 3.13 · pull request #20", options: { color: K.muted } }],
+      { text: "52 new tests · CI green on Python 3.10, 3.11, 3.12 and 3.13 · pull request #20", options: { color: K.muted } }],
     { x: L, y: 6.5, w: CW, h: 0.3, fontSize: 13, valign: "middle" });
     s.addNotes("After the third review we ran our own security review of the code and filed twelve issues. The eight high-priority ones are closed. The most important change is identity. Before, an agent simply said who it was. Now every agent, reviewer and admin has its own token, stored only as a hash, and the gateway takes the identity from the token. That fixes self-approval, rate-limit evasion by changing names, and reviewers attributing decisions to anyone they like. The kill switch is now persisted and revokes pending approvals. Approval deadlines are checked inside the same database update as the approval, so there is no race. Policies are fully validated when loaded and every decision records which policy made it. Secrets are redacted before they are stored or shown. And we tightened the default policy: it used to allow things like any SELECT or a DELETE request to a trusted host. Each fix has a regression test, and CI runs them on four Python versions.");
   }
@@ -791,14 +791,14 @@ async function build() {
   {
     const s = slide("CONTENT_LIGHT", SEC.eval, "04 · EVALUATION", "Testing and results");
     box(s, L, 1.8, 4.0, 1.7, { fill: SEM.allow.tint, line: SEM.allow.dark, radius: 0.08, name: "tests-card" });
-    T(s, "59 / 59", { x: L + 0.3, y: 1.9, w: 3.4, h: 0.85, fontFace: "Cambria", fontSize: 48, bold: true, color: SEM.allow.dark, valign: "middle" });
+    T(s, "69 / 69", { x: L + 0.3, y: 1.9, w: 3.4, h: 0.85, fontFace: "Cambria", fontSize: 48, bold: true, color: SEM.allow.dark, valign: "middle" });
     T(s, "automated tests passing in CI", { x: L + 0.3, y: 2.75, w: 3.4, h: 0.32, fontSize: 15, color: K.ink });
     T(s, "python3 -m unittest discover -s tests", { x: L + 0.3, y: 3.1, w: 3.6, h: 0.28, fontFace: MONO, fontSize: 10, color: K.muted });
     T(s, [
       { text: "Engine and gateway (16)", options: { bold: true, color: K.ink, fontSize: 14, breakLine: true } },
       { text: "allow, deny, review · risk accumulation · bypass regressions · rate limit · lockdown · approval flow · fail-closed · tamper detection", options: { color: K.muted, fontSize: 12, breakLine: true } },
       { text: " ", options: { fontSize: 6, breakLine: true } },
-      { text: "Hardening regressions (42) + demo smoke (1)", options: { bold: true, color: K.ink, fontSize: 14, breakLine: true } },
+      { text: "Hardening regressions (52) + demo smoke (1)", options: { bold: true, color: K.ink, fontSize: 14, breakLine: true } },
       { text: "1,000 concurrent submits · racing approvals · 20 invalid policies · role matrix · CSRF · redaction · restart during lockdown", options: { color: K.muted, fontSize: 12 } },
     ], { x: L, y: 3.7, w: 4.0, h: 3.0 });
     // doughnut of the real --auto run
@@ -824,7 +824,7 @@ async function build() {
       T(s, big, { x: 9.6, y, w: 1.05, h: 0.55, fontFace: "Cambria", bold: true, fontSize: 20, color: K.ink, valign: "middle" });
       T(s, t, { x: 10.7, y, w: 1.95, h: 0.55, fontSize: 11, color: K.muted, valign: "middle" });
     });
-    s.addNotes("We now have 59 automated tests, all passing in continuous integration on four Python versions. Sixteen are the original engine and gateway tests. Forty-two are regression tests for the hardening work: a thousand concurrent submissions, racing approvals, twenty broken policy files, the full role matrix, CSRF, redaction and restarting during a lockdown. The scripted demo still behaves exactly as designed: 42 actions, 28 allowed instantly, 11 denied, three sent to a human. A complete check, from the SDK over HTTP to the database and back, takes about three quarters of a millisecond, and the policy decision itself about twenty microseconds. The gateway handles about two thousand checked actions per second on a laptop, far more than any agent needs.");
+    s.addNotes("We now have 69 automated tests, all passing in continuous integration on four Python versions. Sixteen are the original engine and gateway tests. Fifty-two are regression tests for the hardening work and for the issues an independent code review found: a thousand concurrent submissions, racing approvals, twenty broken policy files, the full role matrix, CSRF, redaction and restarting during a lockdown. The scripted demo still behaves exactly as designed: 42 actions, 28 allowed instantly, 11 denied, three sent to a human. A complete check, from the SDK over HTTP to the database and back, takes about three quarters of a millisecond, and the policy decision itself about twenty microseconds. The gateway handles about two thousand checked actions per second on a laptop, far more than any agent needs.");
   }
 
   // 18b ── Benchmark ─────────────────────────────────────────────────────────

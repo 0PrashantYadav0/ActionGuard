@@ -28,7 +28,10 @@ class PolicyError(ValueError):
 
 
 def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    try:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    except OverflowError:  # an int too large for a float
+        return False
 
 
 def _need(ok, msg):
@@ -137,7 +140,7 @@ def _rule_matches(rule, tool, args):
         try:
             if float(args.get(field)) <= limit:  # NaN compares False, so it escalates (fail-safe)
                 return False
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False
     return True
 
@@ -158,9 +161,9 @@ class Engine:
             q.append(now)
             return len(q) > p.rate_max
 
-    def evaluate(self, agent, tool, args, now=None):
+    def evaluate(self, agent, tool, args, now=None, policy=None):
         now = time.time() if now is None else now
-        p = self.policy  # one snapshot for the whole evaluation, even if a reload swaps it mid-way
+        p = policy or self.policy  # one snapshot for the whole evaluation, even if a reload swaps it mid-way
         if self.lockdown:
             return _result("deny", 100, [_reason("lockdown", "deny", 100, "Global kill switch is engaged")], p)
         if self._over_rate_limit(agent, now, p):

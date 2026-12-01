@@ -11,7 +11,7 @@ ActionGuard 1.1.0: installation, operation, the panel demo runbook, integration,
 ```bash
 python3 --version          # must print 3.10 or higher
 cd ActionGuard             # the project root (contains actionguard/, demo/, tests/)
-python3 -m unittest discover -s tests -v   # optional sanity check: 59 tests, "OK (skipped=1)"
+python3 -m unittest discover -s tests -v   # optional sanity check: 69 tests, "OK (skipped=1)"
 ```
 
 Run every command from the **project root**, so that `python3 -m actionguard --demo` can find the package.
@@ -140,7 +140,7 @@ Then click **Verify audit chain**. On a fresh database this reports `TAMPERING D
 | **4:45–5:15** | Enter → **Scenario 5** | "A buggy agent loops. After 20 calls in 10 seconds the rate limit cuts it off. This is OWASP LLM10, Unbounded Consumption." |
 | **5:15–6:00** | Enter → **Scenario 6**. Watch the red banner appear and disappear. Optionally click **Kill switch** yourself, run `python3 demo/run_demo.py --scenario 1` to show even `git status` denied, then click **Release lockdown** | "Security sees something odd and freezes every agent with one switch. Only an admin credential can do this. Each agent has its own credential with the agent role, so it can't approve itself or lift the lockdown. Engaging lockdown also revokes every pending approval, and the lockdown survives a restart." |
 | **6:00–7:15** | **Tamper moment.** Click **Verify audit chain** → "Chain intact — N entries". Terminal: `python3 demo/tamper.py`. Click **Verify audit chain** again → "TAMPERING DETECTED at entry #6" | "Every decision is in an append-only log where each record contains the SHA-256 of the previous one. Now I play a malicious insider: I open the database directly and change the SSH-key denial to allow. Verify again: the chain breaks at exactly that entry. The edit can't be hidden without recomputing every later hash, and anchoring the head hash externally closes that gap too." |
-| **7:15–8:00** | Back to the stats tiles | "59 automated tests pass in CI on Python 3.10 to 3.13, there are no dependencies beyond Python, and the latency is sub-millisecond. Limitations: regexes can be evaded by obfuscation, which is why unknown commands go to review, and the SDK is cooperative, so the next step is putting tools behind the gateway. Thank you, happy to take questions." |
+| **7:15–8:00** | Back to the stats tiles | "69 automated tests pass in CI on Python 3.10 to 3.13, there are no dependencies beyond Python, and the latency is sub-millisecond. Limitations: regexes can be evaded by obfuscation, which is why unknown commands go to review, and the SDK is cooperative, so the next step is putting tools behind the gateway. Thank you, happy to take questions." |
 
 ### 5.3 Fallback plan
 

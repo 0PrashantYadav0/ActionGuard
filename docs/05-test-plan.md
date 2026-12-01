@@ -25,7 +25,7 @@ Follows the structure of IEEE 829 / ISO/IEC/IEEE 29119-3 (test plan, test-case s
 | **Performance** | Engine and end-to-end latency | `timeit` and repeated SDK calls | §7 |
 
 **Entry criteria:** code complete; policy file valid; Python ≥ 3.10.
-**Exit criteria:** all automated tests pass (16 in version 1.0; 59 in version 1.1, see §10); all system and security cases pass or have a logged defect; NFR-1 is met.
+**Exit criteria:** all automated tests pass (16 in version 1.0; 69 in version 1.1, see §10); all system and security cases pass or have a logged defect; NFR-1 is met.
 
 ## 3. Test environment
 
@@ -218,11 +218,11 @@ Most of these were found by our own probing and code review after the first test
 
 ## 10. Version 1.1 results (December 2026)
 
-The hardening work for issues #1–#8 added 42 regression tests in `tests/test_hardening.py` and one optional smoke test for the Claude demo in `tests/test_demo_smoke.py`.
+The hardening work for issues #1–#8 added 42 regression tests in `tests/test_hardening.py`, plus 10 for defects found in the code review of PR #20, and one optional smoke test for the Claude demo in `tests/test_demo_smoke.py`.
 
 ```text
 $ python3 -m unittest discover -s tests
-Ran 59 tests in 10.9s
+Ran 69 tests in 11.5s
 OK (skipped=1)        # the demo smoke test is skipped when the optional `anthropic` package is absent
 ```
 

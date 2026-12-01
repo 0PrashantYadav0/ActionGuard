@@ -22,7 +22,26 @@ DASHBOARD = HERE / "dashboard.html"
 DEFAULT_POLICY = HERE / "policies" / "default.json"
 DEMO_POLICY = HERE / "policies" / "demo.json"
 MAX_BODY = 1_000_000
-NAME_RX = re.compile(r"^[\w.\-:]{1,64}$")
+NAME_RX = re.compile(r"^[\w.\-:]{1,64}\Z")
+MAX_DEPTH = 32  # nesting limit for action arguments
+MAX_ID = 2 ** 63 - 1  # SQLite INTEGER range
+
+
+def _too_deep(value, limit=MAX_DEPTH):
+    stack = [(value, 0)]
+    while stack:
+        v, d = stack.pop()
+        if d > limit:
+            return True
+        if isinstance(v, dict):
+            stack.extend((x, d + 1) for x in v.values())
+        elif isinstance(v, list):
+            stack.extend((x, d + 1) for x in v)
+    return False
+
+
+def _no_constants(c):
+    raise ValueError(f"non-finite number {c} is not allowed")
 ROLES = {"agent": 0, "reviewer": 1, "admin": 2}
 SESSION_TTL = 8 * 3600
 SUBSCRIBER_QUEUE = 1000
@@ -81,6 +100,7 @@ class Gateway:
         self.engine.lockdown = self.store.lockdown()  # a kill switch survives restarts
         self.principals = principals
         self.sessions = {}  # session id -> (name, role, expires_at)
+        self.session_lock = threading.Lock()  # principals swap and session creation never interleave
         self.subscribers = []
         self.sub_lock = threading.Lock()
         self.lock = threading.Lock()  # submit and lockdown never interleave
@@ -105,7 +125,7 @@ class Gateway:
     def submit(self, agent, tool, args):
         with self.lock:
             p = self.engine.policy
-            verdict = self.engine.evaluate(agent, tool, args)  # decided on the original arguments
+            verdict = self.engine.evaluate(agent, tool, args, policy=p)  # decided on the original arguments
             action = self.store.record(agent, tool, redact(args, p.redact_fields), verdict, p.approval_timeout)
         self.publish("action", action)
         return action
@@ -138,22 +158,33 @@ class Gateway:
     def reload_policy(self, by):
         """Validate fully, audit, then activate. Any failure leaves the active policy in place."""
         candidate = Policy.load(self.policy_path)
-        self.store.log_event("policy_reloaded", {"by": by, "policy": candidate.name, "digest": candidate.digest,
-                                                 "previous_digest": self.engine.policy.digest})
-        self.engine.policy = candidate
+        with self.lock:  # never swap mid-submission: one submission sees one policy
+            self._log_policy(candidate, by)
+            self.engine.policy = candidate
         self.publish("policy", {"name": candidate.name, "digest": candidate.digest})
 
+    def _log_policy(self, candidate, by):
+        self.store.log_event("policy_reloaded", {"by": by, "policy": candidate.name, "digest": candidate.digest,
+                                                 "previous_digest": self.engine.policy.digest})
+
     def reload_principals(self, by):
+        """Validate, audit, then activate. Any failure leaves the old set (and its sessions) in place."""
         candidate = Principals.load(self.principals_path)
-        self.principals = candidate
-        self.sessions.clear()  # revocation takes effect for browser sessions too
-        self.store.log_event("principals_reloaded", {"by": by, "count": len(candidate.by_hash)})
+        with self.session_lock:
+            self.store.log_event("principals_reloaded", {"by": by, "count": len(candidate.by_hash)})
+            self.principals = candidate
+            self.sessions.clear()  # revocation takes effect for browser sessions too
 
     # --- browser sessions ----------------------------------------------------
-    def new_session(self, name, role):
-        sid = secrets.token_urlsafe(32)
-        self.sessions[sid] = (name, role, time.time() + SESSION_TTL)
-        return sid
+    def login(self, token):
+        """Exchange a reviewer/admin token for a session id. Returns (name, role, sid) or None."""
+        with self.session_lock:  # lookup and creation see the same principal set
+            p = self.principals.lookup(token)
+            if not p or ROLES[p[1]] < ROLES["reviewer"]:
+                return None
+            sid = secrets.token_urlsafe(32)
+            self.sessions[sid] = (p[0], p[1], time.time() + SESSION_TTL)
+            return (*p, sid)
 
     def session(self, sid):
         s = self.sessions.get(sid)
@@ -184,11 +215,16 @@ def make_handler(gw):
 
         def _json_body(self):
             n = int(self.headers.get("Content-Length") or 0)
-            if n > MAX_BODY:
-                raise ValueError("body too large")
-            body = json.loads(self.rfile.read(n) or b"{}")
+            if n < 0 or n > MAX_BODY:
+                raise ValueError("invalid body length")
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}", parse_constant=_no_constants)
+            except RecursionError:
+                raise ValueError("body is nested too deeply") from None
             if not isinstance(body, dict):
                 raise ValueError("body must be a JSON object")
+            if _too_deep(body):
+                raise ValueError(f"body is nested more than {MAX_DEPTH} levels deep")
             return body
 
         def _principal(self):
@@ -235,7 +271,7 @@ def make_handler(gw):
             if m := re.fullmatch(r"/v1/actions/(\d+)", path):
                 if not self._require(who, "agent"):
                     return
-                action = gw.store.get(int(m[1]))
+                action = gw.store.get(int(m[1])) if int(m[1]) <= MAX_ID else None
                 if not action or (who[1] == "agent" and action["agent"] != who[0]):
                     return self._send(404, {"error": "not found"})  # agents can't probe others' IDs
                 return self._send(200, action)
@@ -246,10 +282,12 @@ def make_handler(gw):
                 if status is not None and status not in STATUSES:
                     return self._send(400, {"error": f"status must be one of {list(STATUSES)}"})
                 try:
-                    limit = min(int(qs.get("limit", ["200"])[0]), 1000)
+                    limit = int(qs.get("limit", ["200"])[0])
                     before = int(qs["before"][0]) if "before" in qs else None
+                    if not 1 <= limit <= 1000 or (before is not None and not 0 <= before <= MAX_ID):
+                        raise ValueError
                 except ValueError:
-                    return self._send(400, {"error": "limit and before must be integers"})
+                    return self._send(400, {"error": "limit must be 1-1000 and before a valid id"})
                 agent = who[0] if who[1] == "agent" else qs.get("agent", [None])[0]
                 return self._send(200, gw.store.list(limit=limit, status=status, agent=agent, before=before))
             if not self._require(who, "reviewer"):
@@ -272,11 +310,11 @@ def make_handler(gw):
                 return self._send(400, {"error": str(e)})
 
             if path == "/v1/session":  # browser login: exchange a reviewer/admin token for a cookie
-                p = gw.principals.lookup(str(body.get("token", "")))
-                if not p or ROLES[p[1]] < ROLES["reviewer"]:
+                p = gw.login(str(body.get("token", "")))
+                if not p:
                     return self._send(401, {"error": "invalid reviewer or admin token"})
-                sid = gw.new_session(*p)
-                return self._send(200, {"name": p[0], "role": p[1]}, headers=[(
+                name, role, sid = p
+                return self._send(200, {"name": name, "role": role}, headers=[(
                     "Set-Cookie", f"ag_session={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}")])
 
             who = self._principal()
@@ -305,6 +343,8 @@ def make_handler(gw):
             if m := re.fullmatch(r"/v1/actions/(\d+)/(approve|reject)", path):
                 if not self._require(who, "reviewer"):
                     return
+                if int(m[1]) > MAX_ID:
+                    return self._send(404, {"error": "not found"})
                 action = gw.resolve(int(m[1]), m[2] == "approve", who[0])
                 return self._send(200, action) if action else \
                     self._send(409, {"error": "not pending: already decided, expired, revoked, or lockdown is on"})
@@ -347,9 +387,12 @@ def make_handler(gw):
                 while True:
                     try:
                         msg = q.get(timeout=15)
-                        self.wfile.write(f"data: {msg}\n\n".encode())
                     except queue.Empty:
-                        self.wfile.write(b": keepalive\n\n")
+                        msg = None
+                    who = self._principal()  # logout, expiry or revocation ends an open stream before it sends more
+                    if not who or ROLES[who[1]] < ROLES["reviewer"]:
+                        return
+                    self.wfile.write(f"data: {msg}\n\n".encode() if msg else b": keepalive\n\n")
                     self.wfile.flush()
                     with gw.sub_lock:
                         dropped = q not in gw.subscribers

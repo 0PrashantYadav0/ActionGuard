@@ -24,13 +24,13 @@ Every number in this chapter comes from a script in the repository. Appendix~\re
 
 \subsection{Automated tests}
 
-The suite has 59 tests in three files (Table~\ref{tab:tests}). Sixteen predate the hardening work. Forty-two are regression tests written for issues \#2 to \#8, one per acceptance criterion where practical. One smoke test checks that the optional Claude demo can build its tool definitions without an API key; it is skipped when the optional \code{anthropic} package is absent. All 59 pass locally, and CI passed on all four Python versions, including the wheel install and the gateway start-up from outside the source tree.
+The suite has 69 tests in three files (Table~\ref{tab:testsuite}). Sixteen predate the hardening work. Forty-two are regression tests written for issues \#2 to \#8, one per acceptance criterion where practical. Ten more cover defects that an independent code review of the hardening pull request found (an event stream that outlived logout, NaN and oversized numbers, deep nesting, negative lengths and limits, reload ordering, and three SDK edge cases). One smoke test checks that the optional Claude demo can build its tool definitions without an API key; it is skipped when the optional \code{anthropic} package is absent. All 69 pass locally, and CI passed on all four Python versions, including the wheel install and the gateway start-up from outside the source tree.
 
 \begin{table}[ht]
 \centering
 \small
 \caption{Automated test suite (all passing).}
-\label{tab:tests}
+\label{tab:testsuite}
 \begin{tabularx}{\linewidth}{@{}lXr@{}}
 \toprule
 Test class & What it checks & Tests\\
@@ -44,9 +44,11 @@ Test class & What it checks & Tests\\
 \code{AuthTests} & Role matrix, agent isolation, spoofing, rate-limit identity, revocation, sessions and CSRF, SSE (\#6) & 9\\
 \code{RedactionTests} & Secrets absent from SQLite, API responses and the event stream; verdicts unchanged (\#7) & 2\\
 \code{LockdownAndDeadlineTests} & Restart persistence, malformed input, revocation, overdue approval, background expiry, migration (\#8) & 8\\
+\code{ReviewFindingTests} & Stream ends on logout; NaN, huge ids, deep nesting, bad lengths and limits rejected; failed principals reload keeps the old set & 7\\
+\code{SdkEdgeTests} & Cancel affects only waits in progress; malformed reasons and protocol errors still block & 3\\
 \code{ClaudeDemoSmokeTest} & Optional demo builds its six tools without credentials (\#1) & 1\\
 \midrule
-Total & & 59\\
+Total & & 69\\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -80,14 +82,7 @@ Scenario & Agent actions & Outcome\\
 
 After the scenarios, chain verification reported an intact ledger of 47 entries. We then ran \code{demo/tamper.py}, which edits the SQLite file directly and changes the first recorded \code{deny} to \code{allow}. Verification then reported the chain broken at entry 6, with 5 entries verified before the break. This is the expected result for an unkeyed hash chain: the edit is detected unless the attacker recomputes every later hash, a limit we return to in Section~\ref{sec:discussion}.
 
-The same run sent the AWS key \code{AKIAIOSFODNN7EXAMPLE} in the body of a blocked request. A byte search of the database file afterwards found no copy of the key, and found the marker \code{[REDACTED:aws-key]} in its place. The dashboard detail view in Figure~\ref{fig:dash-detail} shows the same thing for a GitHub token: the reviewer sees the destination and the rule that fired, but not the secret.
-
-\begin{figure}[ht]
-\centering
-\includegraphics[width=\linewidth]{dashboard-detail.png}
-\caption{Dashboard detail view of a denied exfiltration attempt. The rules that fired and their risk are listed; the secret in the request body is shown only as a redaction marker.}
-\label{fig:dash-detail}
-\end{figure}
+The same run sent the AWS key \code{AKIAIOSFODNN7EXAMPLE} in the body of a blocked request. A byte search of the database file afterwards found no copy of the key, and found the marker \code{[REDACTED:aws-key]} in its place. The dashboard detail view in Figure~\ref{fig:dash-detail} (Chapter~\ref{ch:design}) shows the same thing for a GitHub token: the reviewer sees the destination and the rule that fired, but not the secret.
 
 \section{Decision quality}\label{sec:quality}
 
