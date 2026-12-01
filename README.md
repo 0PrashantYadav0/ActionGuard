@@ -28,7 +28,7 @@ python3 demo/run_demo.py --scenario 2  # just one scenario
 
 python3 demo/tamper.py                 # edit the audit DB behind ActionGuard's back,
                                        # then click "Verify audit chain" in the dashboard
-python3 -m unittest discover -s tests -v   # 58 tests
+python3 -m unittest discover -s tests -v   # 59 tests (1 skipped without the optional demo SDK)
 python3 eval/benchmark.py              # labelled benchmark: detection, false positives, latency
 ```
 
