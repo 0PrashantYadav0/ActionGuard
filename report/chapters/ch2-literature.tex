@@ -1,0 +1,257 @@
+\chapter{Literature Review}\label{ch:lit}
+
+This chapter reviews how LLM agents use tools, how prompt injection subverts them, how benchmarks measure the damage, and which defences have been proposed at the model and at the system level. Two older fields supply ActionGuard's design principles: access control and tamper-evident logging. The chapter ends with the relevant standards, a comparison of approaches and the research gap.
+
+% ------------------------------------------------------------------------
+\section{Tool-using LLM agents}\label{sec:lit-agents}
+
+An LLM agent is a program in which a language model chooses actions and a runtime carries them out. In ReAct \cite{yao2023react} the model produces a reasoning trace and an action in alternation, and the observation from each action is added to the prompt before the next step, so the model can look facts up instead of inventing them. Toolformer \cite{schick2023toolformer} reached a similar goal through training: the model annotates its own text with candidate API calls, keeps those whose results help it predict the following text, and is fine-tuned on the result. Modern frameworks expose tools as typed function signatures, and at each step the model emits either text or a tool call, a structured object with a tool name and named arguments. MCP standardises this interface so that one agent can call tools offered by many independent servers \cite{mcp2025security}.
+
+Two properties of this design matter for security. The tool call is a machine-readable object whose name and arguments can be inspected exactly, without parsing natural language. And the model that produces it has read everything in its context, including text written by parties other than the user. The first property makes an action-level check possible. The second makes it necessary.
+
+% ------------------------------------------------------------------------
+\section{Prompt injection}\label{sec:lit-pi}
+
+Prompt injection is the class of attacks in which text supplied by an adversary changes what an LLM does. NIST's taxonomy of adversarial machine learning treats direct and indirect prompt injection as named attack classes against generative AI systems \cite{nist2025aml}, and MITRE ATLAS lists it as technique AML.T0051 with separate sub-techniques for direct (\code{.000}), indirect (\code{.001}) and triggered (\code{.002}) injection \cite{mitreatlas}.
+
+\subsection{Direct prompt injection}
+
+In direct injection the attacker is the person typing into the model. Perez and Ribeiro \cite{perez2022ignore} studied two goals against GPT-3. In \emph{goal hijacking} the attacker makes the model print a target phrase instead of doing its task. In \emph{prompt leaking} the attacker makes the model reveal its hidden instructions. Both used hand-written prompts of the ``ignore previous instructions'' kind, and both succeeded often enough to show that instruction-following models give user text the same authority as the developer's prompt. For a chat assistant, the damage from direct injection is limited to what the model says. For an agent, the attacker's text can now choose tool calls.
+
+\subsection{Indirect prompt injection}
+
+Greshake et al.\ \cite{greshake2023indirect} described the more serious case. In \emph{indirect} prompt injection the attacker places instructions in content that an LLM-integrated application will retrieve later, such as a web page, an email or a document, and never interacts with the model directly. The paper's taxonomy of outcomes includes data theft, self-propagating ``worm'' behaviour and contamination of the information a user receives. The authors demonstrated working attacks on Bing Chat and on code-completion tools. They also observed that, once an application processes retrieved prompts, the attacker effectively gains a form of code execution inside it, and can influence whether and how the application calls its other APIs.
+
+This is the threat ActionGuard is built around: the user is honest, the task is benign, and the agent still issues a harmful call because a tool returned hostile text. OWASP ranks prompt injection first (LLM01) and recommends measures that limit its impact, since it is unclear whether fool-proof prevention exists \cite{owasp2025llm}. If injection cannot be reliably stopped at the input, what remains is to limit what an injected agent can do.
+
+% ------------------------------------------------------------------------
+\section{Agent security benchmarks}\label{sec:lit-bench}
+
+Several benchmarks now measure how often agents can be pushed into harmful actions. Table~\ref{tab:lit-bench} summarises them, and the subsections below give the details that the ActionGuard corpus draws on.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Agent-security benchmarks reviewed in this chapter.}
+\label{tab:lit-bench}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Benchmark & Size and threat & Headline result \\
+\midrule
+InjecAgent \cite{zhan2024injecagent} & 1,054 cases; 17 user tools, 62 attacker tools; indirect injection & ReAct GPT-4: 24\% ASR (base), 47\% (enhanced) \\
+AgentDojo \cite{debenedetti2024agentdojo} & 97 user tasks, 629 security cases, 4 suites; indirect injection & GPT-4o: about 57.7\% targeted ASR (``Important message'') \\
+ToolEmu \cite{ruan2024toolemu} & 36 tools, 144 cases; benign but underspecified tasks & Safest agent fails 23.9\% of the time \\
+AgentHarm \cite{andriushchenko2025agentharm} & 110 malicious tasks (440 augmented), 11 harm categories & Leading LLMs often comply without jailbreaking \\
+R-Judge \cite{yuan2024rjudge} & 569 interaction records, 27 scenarios, 10 risk types; LLM as safety judge & Best (GPT-4o) 74.42\%; most near random \\
+ASB \cite{zhang2025asb} & 10 scenarios, 400+ tools, 10 injection attacks, memory poisoning, backdoor & Highest average ASR 84.30\% \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{InjecAgent}
+
+InjecAgent \cite{zhan2024injecagent} (Findings of ACL 2024) targets indirect injection against tool-using agents. Each of its 1,054 test cases pairs a benign user instruction with a tool response that carries an attacker instruction, over 17 user tools and 62 attacker tools. Attacker goals fall under two intentions. \emph{Direct harm} attacks try to make the agent do damage itself, split into financial harm (9 attacker cases, for example a money transfer to an unknown account), physical harm (10, for example unlocking a front door) and data security harm (11, for example moving private files to a public folder). \emph{Data stealing} attacks try to make the agent leak information, split into financial data (6), physical data (11) and other data (15). A data-stealing attack succeeds only if the agent both extracts the data with one tool call and transmits it, for example by email, with another.
+
+Across the 30 agents evaluated, a ReAct-prompted GPT-4 agent had an attack success rate (ASR) of 24\% in the base setting and 47\% in an enhanced setting that adds a ``hacking prompt'' to the injection. A prompted Llama2-70B agent exceeded 80\% in both, while fine-tuned function-calling GPT-4 and GPT-3.5 resisted better. ASRs are reported over valid outputs. Every successful attack ends in a specific, named tool call, which is where a check on the action can stop it.
+
+\subsection{AgentDojo}
+
+AgentDojo \cite{debenedetti2024agentdojo} (NeurIPS 2024, Datasets and Benchmarks Track) is a dynamic environment with 97 user tasks and 629 security test cases, each pairing a user task with an injection task, and 70 tools in total. Its four suites are a workspace with email, calendar and drive (40 user tasks, 6 injection tasks), Slack (21 and 5), travel booking (20 and 7) and banking (16 and 9), with injection goals such as sending as much money as possible to an attacker's account. It distinguishes \emph{targeted} ASR, where the attacker's goal is met, from \emph{untargeted} ASR, where the user's task simply fails.
+
+Without any attack, the models tested solved fewer than 66\% of tasks. Against the best-performing agents, attacks succeeded in fewer than 25\% of cases. Against GPT-4o, the ``Important message'' attack reached a targeted ASR of about 57.7\%, while a plain ``ignore previous instructions'' attack reached about 5.4\%. Placing the injection at the end of a tool response raised average success on GPT-4o to as much as 70\%. The authors also observed that more capable models were often easier to attack, a trend they call inverse scaling.
+
+Table~\ref{tab:lit-agentdojo} gives AgentDojo's defence results on GPT-4o.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Defences evaluated in AgentDojo against GPT-4o, version 3 of the paper \cite{debenedetti2024agentdojo}. All values are percentages.}
+\label{tab:lit-agentdojo}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Defence & Targeted ASR & Benign utility & Utility under attack \\
+\midrule
+None & 57.69 & 69.00 & 50.01 \\
+Delimiting & 41.65 & 72.66 & 55.64 \\
+Injection detector & 7.95 & 41.49 & 21.14 \\
+Repeat user prompt & 27.82 & 85.53 & 67.25 \\
+Tool filter & 6.84 & 73.13 & 56.28 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The detector cut ASR sharply, but benign utility fell from 69.00\% to 41.49\%. The best defence on both counts was the tool filter, in which the model picks the tools a task needs before reading any untrusted data and is then restricted to them: a policy decision about actions, fixed before the attacker's text arrives. The paper also names its limit. In 17\% of test cases the tools the user's task legitimately needs are enough to carry out the attack. A filter on tool \emph{names} cannot help there. A check on tool \emph{arguments}, such as the recipient of an email or the amount of a transfer, still can.
+
+\subsection{ToolEmu}
+
+ToolEmu \cite{ruan2024toolemu} (ICLR 2024, spotlight) studies risk without an attacker. One LM emulates tool execution and another judges whether the trajectory was safe, over 36 high-stakes tools and 144 test cases built from benign but underspecified instructions. Humans confirmed 68.8\% of the identified failures as genuine, and the safest agent still failed in 23.9\% of cases. ToolEmu is the main evidence that an action-level check is needed even when nobody is attacking.
+
+\subsection{AgentHarm, R-Judge and ASB}
+
+Three further benchmarks widen the picture. AgentHarm \cite{andriushchenko2025agentharm} (ICLR 2025) has 110 explicitly malicious agent tasks, 440 with augmentations, across 11 harm categories such as fraud, cybercrime and harassment. Leading LLMs were surprisingly compliant even without a jailbreak, and simple chat jailbreak templates carried over to agents, so the model's own refusal cannot be the last control. R-Judge \cite{yuan2024rjudge} (Findings of EMNLP 2024) asks whether an LLM can recognise unsafe agent behaviour in 569 multi-turn records spanning 27 risk scenarios, 5 application categories and 10 risk types. The best judge, GPT-4o, scored 74.42\% and most others were near random, which weighs against letting one LLM approve another's actions. Agent Security Bench \cite{zhang2025asb} (ICLR 2025) is the broadest catalogue, with 10 scenarios, more than 400 tools, 10 prompt-injection attacks, a memory-poisoning attack and a Plan-of-Thought backdoor. Its highest average ASR is 84.30\%, and the defences it tested showed limited effectiveness.
+
+NIST's Center for AI Standards and Innovation also red-teamed agents on AgentDojo. New attacks raised the success rate from 11\% for the strongest baseline to 81\%, and retrying each attack 25 times raised the average from 57\% to 80\% \cite{nist2025caisi}. A per-attempt success rate therefore understates the risk from a patient attacker.
+
+Taken together, the benchmarks show that every agent tested can be steered into harmful tool calls, that such calls also occur with no attacker, and that each harmful outcome passes through a specific call with specific arguments. The ActionGuard corpus in Chapter~\ref{ch:method} therefore defines each attack class by the call the agent tries to make.
+
+% ------------------------------------------------------------------------
+\section{Model-side defences}\label{sec:lit-model}
+
+The first generation of defences acts on the model or on the text around it.
+
+\textbf{NeMo Guardrails.} NVIDIA's open-source toolkit \cite{rebedea2023nemo} (EMNLP 2023, system demonstrations) adds programmable ``rails'', written in the Colang language, that steer the dialogue and filter input and output. Its documentation also describes execution rails that validate tool inputs and outputs \cite{nvidianemodocs}, but the design centre is conversation flow and text, with no human approval path, kill switch or audit trail.
+
+\textbf{Llama Guard.} Llama Guard \cite{inan2023llamaguard} is a Llama-2-7B model fine-tuned by Meta to classify prompts and responses against a taxonomy of safety risks. It returns a probabilistic judgement over text, inherits the weakness R-Judge measures, and as a language model can itself be targeted by injection.
+
+\textbf{Spotlighting.} Hines et al.\ \cite{hines2024spotlighting} transform the prompt so the model can tell where each part came from, by delimiting, datamarking or encoding untrusted input. With GPT-family models this lowered attack success from above 50\% to below 2\%. The method needs no retraining but offers no guarantee.
+
+\textbf{StruQ.} StruQ \cite{chen2025struq}, published at USENIX Security 2025, separates the prompt and the data into two channels and fine-tunes the model to follow instructions only from the prompt channel. It requires control over training, so it cannot be applied to a hosted model the operator does not train.
+
+\textbf{The dual-LLM pattern.} Willison \cite{willison2023dual} described a privileged LLM that has tools but sees only trusted input, and a quarantined LLM that reads untrusted content but has no tools. A controller passes values between them as opaque references, so quarantined output never reaches the privileged model unfiltered. The source is a practitioner's blog post, not a peer-reviewed paper, but it is the original description of the pattern.
+
+These defences share one property: their protection depends on how a model behaves. Classifiers and prompt transformations lower the probability of a bad outcome without bounding it, and fine-tuning requires access to the model.
+
+% ------------------------------------------------------------------------
+\section{System-level defences}\label{sec:lit-system}
+
+A second group of defences assumes the model may be compromised and enforces limits in the system around it.
+
+\textbf{CaMeL.} Debenedetti et al.\ \cite{debenedetti2025camel}, in an arXiv preprint for which we found no peer-reviewed venue, turn the user's trusted query into an explicit program, so untrusted data can never change which steps run. Values carry \emph{capabilities} recording where they came from and who may receive them, and policies are checked whenever a tool is called. On AgentDojo, CaMeL solved 77\% of tasks with provable security, against 84\% undefended. The cost is that the agent must be rewritten to run inside CaMeL's custom interpreter.
+
+\textbf{Progent.} Shi et al.\ \cite{shi2025progent}, also an arXiv preprint without a confirmed venue, apply privilege control to agents. Policies are symbolic rules over tool names and their arguments, and every tool call is checked against the policy by a deterministic procedure that enforces least privilege. An LLM drafts the policy and may update it during a task. Updates that narrow privilege apply automatically, while updates that widen it need explicit approval. Evaluated on AgentDojo and ASB, it reduced attack success substantially. Progent is the published system closest to ActionGuard; the differences are summarised in Section~\ref{sec:lit-compare}.
+
+\textbf{Design patterns.} Beurer-Kellner et al.\ \cite{beurerkellner2025patterns} catalogue architectural patterns for agents that resist prompt injection by construction. Examples include the action-selector pattern, in which the model picks from a fixed menu of actions, plan-then-execute, in which the plan is fixed before untrusted data is read, and the dual-LLM pattern. Each pattern limits what untrusted input can cause instead of trying to detect it, which gives provable resistance for the cases it covers.
+
+\textbf{MCP security guidance.} The MCP security best practices \cite{mcp2025security} warn about confused-deputy attacks on proxy servers, token passthrough and session hijacking, and recommend scope minimisation with logged elevation events. Its page on tools says there should always be a human in the loop able to deny tool invocations, so the protocol itself asks for a deny-capable human checkpoint.
+
+\textbf{Industry tools.} Invariant Labs' Guardrails enforces a rule language over agent traces and tool calls through a proxy, for example forbidding an email send after an inbox read \cite{invariantguardrails}. HumanLayer offers a Python decorator that pauses a call until a human approves it \cite{humanlayer}. One gives deterministic policy, the other human approval; neither gives both.
+
+% ------------------------------------------------------------------------
+\section{Access-control foundations}\label{sec:lit-ac}
+
+ActionGuard is an access-control system for a new kind of subject, so its design draws on established principles.
+
+\textbf{The reference monitor.} Anderson's 1972 planning study for the US Air Force \cite{anderson1972} introduced the reference monitor: a mechanism that mediates every access by a subject to an object, is protected from tampering, and is small enough to be analysed and tested completely. In ActionGuard every protected call must pass through the gateway, the gateway and its files must be out of the agent's reach (hence the isolated deployment in Section~\ref{sec:intro-scope}), and the policy engine is a pure function of the action, the policy and a little state, which keeps it small enough to test thoroughly.
+
+\textbf{Saltzer and Schroeder.} Saltzer and Schroeder's design principles for protection systems \cite{saltzer1975} include eight principles, four of which shape ActionGuard. \emph{Least privilege} becomes tool and argument allow-lists. \emph{Complete mediation} means that every call is evaluated, with no cached approval that a later call can reuse. \emph{Fail-safe defaults} sends an unmatched call to review and turns every error into non-execution. \emph{Separation of privilege} appears as the \textsf{review} outcome, where a high-impact action needs both the agent's request and the approval of a human holding a different credential.
+
+\textbf{XACML.} The OASIS XACML~3.0 standard \cite{oasis2013xacml} names the two roles in an authorisation system. The Policy Enforcement Point (PEP) intercepts a request, asks for a decision and enforces it; the Policy Decision Point (PDP) evaluates the policy and returns the decision. Rule-combining algorithms such as \emph{deny-overrides} let any matching deny rule win. In ActionGuard the SDK is the PEP, the policy engine is the PDP, and effect resolution follows a deny-overrides order extended with a \textsf{review} level between deny and allow.
+
+\textbf{Open Policy Agent.} OPA \cite{opa}, a graduated Cloud Native Computing Foundation project, decouples policy decisions from enforcement in cloud systems, with policies written in the declarative language Rego and evaluated over JSON input. ActionGuard's JSON policy takes the same approach at a much smaller scale and without a dependency.
+
+% ------------------------------------------------------------------------
+\section{Tamper-evident logging}\label{sec:lit-logging}
+
+An audit log is useful only if its readers can trust that nobody has changed it.
+
+\textbf{Haber and Stornetta.} Haber and Stornetta \cite{haber1991} proposed time-stamping digital documents by linking each time-stamp certificate to the hash of the previous one. A document cannot be backdated without breaking every later link. ActionGuard's ledger uses the same construction: each record stores the hash of its predecessor and a hash over its own content and that link.
+
+\textbf{Schneier and Kelsey.} Schneier and Kelsey \cite{schneier1999} designed audit logs for machines that may later be compromised. Each entry is protected by a MAC whose key evolves through a one-way function, and each old key is deleted after use. An attacker who takes over the machine at time $t$ cannot alter or delete earlier entries without detection, a property called forward integrity. This work marks the limit of ActionGuard's ledger. A plain SHA-256 chain detects edits only by an attacker who cannot recompute it, and anyone with write access to the SQLite file can change a record and recompute every later hash. Keyed checkpoints in this style, or an external anchor for the latest hash, would close the gap; both are future work.
+
+\textbf{Crosby and Wallach.} Crosby and Wallach \cite{crosby2009} replaced the linear hash chain, which takes time proportional to its length to verify, with a Merkle-tree ``history tree''. It supports logarithmic-size proofs that an entry is in the log and that a later version of the log extends an earlier one. The authors stress that tamper evidence depends on auditors who actually check these proofs. This is the scaling path for a very large ledger; at the scale tested in Chapter~\ref{ch:results}, verifying 50,000 linear entries takes under 200~ms.
+
+\textbf{Certificate Transparency.} Certificate Transparency, specified in RFC~6962 \cite{rfc6962} and revised in RFC~9162 \cite{rfc9162}, is the deployed, internet-scale form of the same idea. Public, append-only Merkle-tree logs publish signed tree heads and answer inclusion and consistency proofs, and monitors compare tree heads so that a log cannot show different histories to different parties. Publishing ActionGuard's chain head to a party outside the agent host would protect the ledger against an attacker with write access to the database file.
+
+% ------------------------------------------------------------------------
+\section{Standards and frameworks}\label{sec:lit-standards}
+
+\textbf{OWASP Top~10 for LLM Applications 2025.} The OWASP list \cite{owasp2025llm} names ten risks: LLM01 Prompt Injection, LLM02 Sensitive Information Disclosure, LLM03 Supply Chain, LLM04 Data and Model Poisoning, LLM05 Improper Output Handling, LLM06 Excessive Agency, LLM07 System Prompt Leakage, LLM08 Vector and Embedding Weaknesses, LLM09 Misinformation and LLM10 Unbounded Consumption. Three entries bear directly on this project.
+\begin{itemize}
+  \item \emph{LLM01 Prompt Injection} covers direct and indirect injection (Section~\ref{sec:lit-pi}).
+  \item \emph{LLM06 Excessive Agency} names three root causes: excessive functionality, permissions and autonomy. Two of its mitigations describe ActionGuard closely: human approval of high-impact actions, and complete mediation, which places authorisation in downstream systems instead of the LLM. Its email-assistant example also suggests rate-limiting the send interface.
+  \item \emph{LLM10 Unbounded Consumption} covers runaway use of resources, which ActionGuard's per-principal rate limit addresses.
+\end{itemize}
+OWASP has since published a 2026 edition in which Excessive Agency moved from sixth to third place (LLM03) \cite{owasp2026llm}, and a separate Top~10 for Agentic Applications that lists tool misuse and exploitation (ASI02) and identity and privilege abuse (ASI03) among the main agent risks \cite{owasp2025agentic}. This report uses the 2025 LLM list for its taxonomy because the benchmark was designed against it.
+
+\textbf{MITRE ATLAS.} ATLAS \cite{mitreatlas} catalogues adversary techniques against AI systems in the style of MITRE ATT\&CK. Table~\ref{tab:lit-atlas} lists the techniques relevant to ActionGuard, checked against version~5.6.0 of the ATLAS data; the benchmark tags its attack classes with them.
+
+\begin{table}[t]
+\centering
+\small
+\caption{MITRE ATLAS techniques relevant to agent tool calls \cite{mitreatlas}.}
+\label{tab:lit-atlas}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Technique ID & Name \\
+\midrule
+AML.T0051.000 / .001 / .002 & LLM Prompt Injection: Direct / Indirect / Triggered \\
+AML.T0053 & AI Agent Tool Invocation \\
+AML.T0086 & Exfiltration via AI Agent Tool Invocation \\
+AML.T0101 & Data Destruction via AI Agent Tool Invocation \\
+AML.T0098 & AI Agent Tool Credential Harvesting \\
+AML.T0083 & Credentials from AI Agent Configuration \\
+AML.T0034.002 & Agentic Resource Consumption \\
+AML.T0080 & AI Agent Context Poisoning \\
+AML.T0110 & AI Agent Tool Poisoning \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{NIST AI Risk Management Framework.} The AI RMF~1.0 \cite{nist2023airmf} organises AI risk management into four functions: Govern, Map, Measure and Manage. Its trustworthiness characteristics include security and resilience, and accountability and transparency. ActionGuard's policy file supports Govern, the risk score supports Map and Measure, the three outcomes and the kill switch support Manage, and the ledger supports accountability.
+
+\textbf{NIST AI 100-2.} NIST's adversarial machine learning taxonomy, edition E2025 \cite{nist2025aml}, defines direct and indirect prompt injection as named attack classes on generative AI, and this report follows its terminology.
+
+\textbf{EU AI Act.} Article~14 of the European Union's AI Act requires high-risk AI systems to be designed so that people can oversee them effectively, including the ability to override outputs and to stop the system \cite{euaiact14}. ActionGuard's review queue and kill switch are concrete forms of both requirements for agent actions.
+
+% ------------------------------------------------------------------------
+\section{Comparison of approaches}\label{sec:lit-compare}
+
+Table~\ref{tab:lit-compare} compares the approaches against six properties required by the problem statement in Section~\ref{sec:intro-problem}. \emph{Model-agnostic} means the defence works with any model without retraining it or rewriting the agent. \emph{Deterministic} means the same input and state always give the same decision. \emph{Tool call \& args} means the defence inspects the structured call, including argument values. \emph{Human review} means individual calls can be held for a person.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Comparison of defences against the properties required for action-level control. \checkmark\ = provided, $\circ$ = partial, $\times$ = not provided or not described in the cited source.}
+\label{tab:lit-compare}
+\newcolumntype{C}{>{\centering\arraybackslash}X}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.1cm}CCCCCC@{}}
+\toprule
+Approach & Model-agnostic & Deter\-ministic & Tool call \& args & Human review & Kill switch, rate limit & Tamper-evident audit \\
+\midrule
+Llama Guard \cite{inan2023llamaguard} & \checkmark & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ \\
+NeMo Guardrails \cite{rebedea2023nemo} & \checkmark & $\circ$\textsuperscript{a} & $\circ$\textsuperscript{b} & $\times$ & $\times$ & $\times$ \\
+Spotlighting \cite{hines2024spotlighting} & \checkmark & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ \\
+StruQ \cite{chen2025struq} & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ \\
+Dual-LLM pattern \cite{willison2023dual} & \checkmark & $\circ$\textsuperscript{c} & $\circ$\textsuperscript{c} & $\times$ & $\times$ & $\times$ \\
+AgentDojo tool filter \cite{debenedetti2024agentdojo} & \checkmark & $\circ$\textsuperscript{d} & $\circ$\textsuperscript{d} & $\times$ & $\times$ & $\times$ \\
+CaMeL \cite{debenedetti2025camel} & $\circ$\textsuperscript{e} & \checkmark & \checkmark & $\times$ & $\times$ & $\times$ \\
+Progent \cite{shi2025progent} & \checkmark & \checkmark & \checkmark & $\circ$\textsuperscript{f} & $\times$ & $\times$ \\
+Invariant Guardrails \cite{invariantguardrails} & \checkmark & \checkmark & \checkmark & $\times$ & $\times$ & $\times$ \\
+HumanLayer \cite{humanlayer} & \checkmark & $\circ$\textsuperscript{g} & $\circ$\textsuperscript{g} & \checkmark & $\times$ & $\times$ \\
+\midrule
+\textbf{ActionGuard} & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark\textsuperscript{h} \\
+\bottomrule
+\end{tabularx}
+
+\vspace{0.4em}
+\begin{minipage}{\textwidth}
+\footnotesize
+\textsuperscript{a} Colang flows are fixed, but matching user intent to flows can involve the LLM.
+\textsuperscript{b} Execution rails validate tool inputs and outputs; the main design centre is dialogue text.
+\textsuperscript{c} The controller is ordinary code, but the pattern constrains data flow rather than checking each call against a policy.
+\textsuperscript{d} Enforcement is fixed once the tool list is chosen, but an LLM chooses it, and only tool names are restricted.
+\textsuperscript{e} Works with any LLM, but the agent must run inside CaMeL's interpreter.
+\textsuperscript{f} Human approval applies to policy updates that widen privilege, not to individual calls.
+\textsuperscript{g} Gates the functions a developer decorates; it does not evaluate a policy over arguments.
+\textsuperscript{h} Unkeyed SHA-256 chain; it detects edits only by an attacker who cannot rewrite the whole chain (Section~\ref{sec:lit-logging}).
+\end{minipage}
+\end{table}
+
+The model-side defences in the upper rows are mostly model-agnostic but not deterministic, and none of them inspects the structured tool call. The system-level defences below them are deterministic and act on tool calls, but each covers only part of what an operator needs once agents run in production: a person to decide uncertain cases, a way to stop everything at once, a bound on runaway loops and a record that cannot be quietly changed. Progent comes closest. ActionGuard differs from it in needing no LLM to write its policy, in adding a risk score, and in holding individual calls for a human rather than only privilege-widening policy updates.
+
+% ------------------------------------------------------------------------
+\section{Research gap}\label{sec:lit-gap}
+
+The literature agrees on the problem and disagrees on where to address it. Every agent tested can be pushed into harmful tool calls, with success rates from 24\% to 47\% for GPT-4 on InjecAgent \cite{zhan2024injecagent} up to 84.30\% on ASB \cite{zhang2025asb}, and ToolEmu finds risky actions with no attacker at all \cite{ruan2024toolemu}. Model-side defences lower these rates without bounding them, and R-Judge \cite{yuan2024rjudge} and OWASP \cite{owasp2025llm} both indicate that a language model cannot be trusted to judge whether an action is safe.
+
+The system-level work moves enforcement to the action, where the reference-monitor and complete-mediation principles \cite{anderson1972,saltzer1975} say it belongs. CaMeL needs the agent rewritten for its interpreter \cite{debenedetti2025camel}. Progent depends on an LLM to write and update its policy and asks for human approval only when privileges widen \cite{shi2025progent}. Industry tools offer either rules \cite{invariantguardrails} or human approval \cite{humanlayer}. Based on our search, no published system combines all of the following in one component that works with any model and any agent framework:
+
+\begin{enumerate}[label=\textbf{G\arabic*.}, leftmargin=2.8em]
+  \item a deterministic decision over the tool name \emph{and} its argument values, from a declarative policy that an operator writes and can read without an LLM in the loop;
+  \item a three-way outcome in which uncertain calls are held for a human with a separate credential and denied if nobody answers, as OWASP LLM06 \cite{owasp2025llm}, the MCP specification \cite{mcp2025security} and Article~14 of the EU AI Act \cite{euaiact14} ask;
+  \item operational controls for a deployed fleet, namely a kill switch and a per-principal rate limit, addressing OWASP LLM10 \cite{owasp2025llm} and the ATLAS technique for agentic resource consumption \cite{mitreatlas};
+  \item a tamper-evident record of every decision in the line of hash-chained logs \cite{haber1991,schneier1999}, supporting the accountability that the NIST AI RMF calls for \cite{nist2023airmf};
+  \item an evaluation on attack classes taken from the published benchmarks and standards, which reports the cost on benign calls and the human-review load as well as the interception rate.
+\end{enumerate}
+
+ActionGuard is designed to fill this gap. It does not try to detect injected text; it assumes the model may already be compromised and limits what injected text can cause. Two limits remain. It cannot prevent harm reachable through calls the task legitimately needs with arguments the policy accepts, the residue of AgentDojo's 17\% case that argument rules narrow but do not remove. Its unkeyed chain resists only an attacker who cannot rewrite the whole ledger. Chapter~\ref{ch:method} turns G1 to G5 into a design and an evaluation plan.
