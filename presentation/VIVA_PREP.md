@@ -22,7 +22,7 @@ Everything here matches the code on `harden/p1` (PR #20) and the numbers in `eva
 | End-to-end SDK check over HTTP | 0.75 ms median, 1.01 ms p99 | same |
 | Throughput | ~2,000 checked actions/s (flat from 2 to 16 clients) | same |
 | Chain verification | 7 ms / 1k entries, 197 ms / 50k entries | same |
-| Tests | 59 (16 original + 42 hardening regressions + 1 optional smoke), CI on Python 3.10-3.13 | `tests/`, `.github/workflows/ci.yml` |
+| Tests | 69 (16 original + 52 hardening and review regressions + 1 optional smoke), CI on Python 3.10-3.13 | `tests/`, `.github/workflows/ci.yml` |
 | Default policy | 19 rules, `default_decision: review`, review ≥ 50 risk, deny ≥ 90 | `actionguard/policies/default.json` |
 | Rate limit | 20 actions / 10 s per principal | same |
 | Approval timeout | 120 s, then `expired` (= denied) | same |
@@ -53,7 +53,7 @@ cd ActionGuard
 git checkout harden/p1           # or main once PR #20 is merged
 lsof -ti tcp:8700 | xargs kill   # free the port
 rm -f actionguard.db             # fresh DB, so the tamper hits entry #6
-python3 -m unittest discover -s tests   # expect: Ran 59 tests ... OK (skipped=1)
+python3 -m unittest discover -s tests   # expect: Ran 69 tests ... OK (skipped=1)
 python3 -m actionguard --demo    # terminal 1
 ```
 
@@ -126,7 +126,7 @@ python3 -m actionguard --demo    # terminal 1
 **Process**
 
 26. **Which SDLC model?** Iterative and incremental: engine first (riskiest), then store, gateway and SDK, then dashboard and demo, then hardening. Each increment ended with something runnable for a review.
-27. **What did you change after Review 3?** We reviewed our own code, filed 12 issues, and closed the 8 high-priority ones with 42 regression tests and CI. The other 4 are the future-work list.
+27. **What did you change after Review 3?** We reviewed our own code, filed 12 issues, and closed the 8 high-priority ones with 42 regression tests and CI. An independent review of that pull request found ten smaller defects, which we fixed with ten more tests before merging. The other 4 are the future-work list.
 28. **Who did what?** `[fill in per member before the viva]`
 
 ## 6. Before submission checklist

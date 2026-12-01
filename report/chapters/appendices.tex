@@ -3,7 +3,7 @@
 All commands run from the repository root with Python 3.10 or newer. The core needs no third-party packages; the figures need \code{matplotlib}.
 
 \begin{lstlisting}[language=bash]
-python3 -m unittest discover -s tests -v       # 59 tests (1 skipped without the optional demo SDK)
+python3 -m unittest discover -s tests -v       # 69 tests (1 skipped without the optional demo SDK)
 python3 eval/benchmark.py                      # eval/results/results.json and results.md
 pip install matplotlib && python3 eval/plots.py   # report/figures/*.pdf
 python3 -m actionguard --demo                  # terminal 1: gateway and dashboard on :8700
@@ -59,7 +59,7 @@ Rule & Tool & Effect & Risk & Description\\
 \centering
 \small
 \caption{Gateway endpoints and the minimum role each needs.}
-\label{tab:api}
+\label{tab:apisummary}
 \begin{tabularx}{\linewidth}{@{}llX@{}}
 \toprule
 Method and path & Role & Purpose\\

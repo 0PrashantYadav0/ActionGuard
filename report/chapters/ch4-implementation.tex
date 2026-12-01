@@ -369,7 +369,7 @@ A separate \code{demo} job installs the \code{demo} extra on Python 3.12 and run
 % ---------------------------------------------------------------------------
 \section{Testing strategy}\label{sec:testing}
 
-The suite has 59 tests in ten classes across three files (Table~\ref{tab:tests}). In a core installation without the optional Anthropic SDK, 58 run and the demo smoke test is skipped. \emph{Unit} tests exercise \code{Policy}, \code{Engine} and \code{redact} directly, with an injected clock for the rate limit. \emph{Integration} tests start a real \code{ThreadingHTTPServer} on an ephemeral port with a temporary database (the \code{TempGateway} helper) and drive it through the SDK or raw HTTP, covering approval, roles, sessions and CSRF, the event stream, restarts, background expiry and migration of a version~1.0 database. \emph{Regression} tests pin each fixed defect to the input that exposed it, such as a newline smuggled after \code{git status}, a recipient list ending in \code{@acme.com}, a commented \code{DROP/**/TABLE}, or an approval after the deadline.
+The suite has 69 tests in twelve classes across three files (Table~\ref{tab:tests}). In a core installation without the optional Anthropic SDK, 68 run and the demo smoke test is skipped. \emph{Unit} tests exercise \code{Policy}, \code{Engine} and \code{redact} directly, with an injected clock for the rate limit. \emph{Integration} tests start a real \code{ThreadingHTTPServer} on an ephemeral port with a temporary database (the \code{TempGateway} helper) and drive it through the SDK or raw HTTP, covering approval, roles, sessions and CSRF, the event stream, restarts, background expiry and migration of a version~1.0 database. \emph{Regression} tests pin each fixed defect to the input that exposed it, such as a newline smuggled after \code{git status}, a recipient list ending in \code{@acme.com}, a commented \code{DROP/**/TABLE}, or an approval after the deadline.
 Concurrency tests use thread pools and barriers to force races and then check that every caller got its own record, that competing resolutions produced one transition, and that the chain still verifies; replacing the store's audit method with one that raises confirms that the action write rolls back with it.
 
 \begin{table}[htbp]
@@ -389,9 +389,11 @@ Class (file) & Tests & Level & Verifies \\
 \code{AuthTests} (b) & 9 & Integration & Roles, isolation, identity, sessions, CSRF (\#6) \\
 \code{RedactionTests} (b) & 2 & Unit, integration & Secrets absent everywhere (\#7) \\
 \code{LockdownAndDeadlineTests} (b) & 8 & Integration & Persistence, revocation, deadlines, migration (\#8) \\
+\code{ReviewFindingTests} (b) & 7 & Integration & Stream ends on logout, NaN, huge ids, nesting, limits, reload order \\
+\code{SdkEdgeTests} (b) & 3 & Unit & Cancel scope, malformed reasons, protocol errors \\
 \code{ClaudeDemoSmokeTest} (c) & 1 & Smoke & Demo tools construct (\#1) \\
 \midrule
-Total & 59 & & \\
+Total & 69 & & \\
 \bottomrule
 \end{tabularx}
 \par\smallskip\footnotesize Files: (a) \code{tests/test\_actionguard.py}, (b) \code{tests/test\_hardening.py}, (c) \code{tests/test\_demo\_smoke.py}.
