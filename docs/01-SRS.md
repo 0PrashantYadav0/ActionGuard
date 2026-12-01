@@ -1,5 +1,7 @@
 # Software Requirements Specification (SRS)
 
+> **Version 1.1 (December 2026):** the P1 hardening work (issues #1–#8) added per-principal credentials and roles, a persisted kill switch, approval deadlines enforced inside the database update, full policy validation with a policy digest, argument redaction, a conservative default policy with a separate demo policy, a hardened SDK, and packaging with CI. Behaviour that differs from this document is specified in [API spec §0](03-api-and-policy-spec.md#0-changes-in-11-hardening-issues-18) and [threat model §5](04-threat-model.md). Paths: the dashboard is now `actionguard/dashboard.html` and policies are in `actionguard/policies/`.
+
 **Project:** ActionGuard, an execution firewall for AI agents
 **Version:** 1.0 (matches `actionguard.__version__ = "1.0.0"`)
 **Standard followed:** IEEE Std 830-1998 structure, with ISO/IEC/IEEE 29148:2018 requirement attributes
@@ -20,7 +22,7 @@ ActionGuard consists of:
 - a **store** (`actionguard/store.py`) holding action state and a hash-chained audit ledger in SQLite;
 - an **HTTP gateway** (`actionguard/server.py`) exposing a REST API, a server-sent-event stream and the dashboard;
 - a **Python SDK** (`actionguard/sdk.py`) that wraps agent tools and enforces the verdict;
-- a **dashboard** (`dashboard/index.html`) for reviewers.
+- a **dashboard** (`actionguard/dashboard.html`) for reviewers.
 
 ActionGuard does not execute tools, sandbox processes, or inspect prompts. Those are outside its scope.
 
@@ -255,7 +257,7 @@ flowchart LR
 | Field | Value |
 |---|---|
 | Actor | Security admin |
-| Main flow | 1. Edit `policies/default.json` (or the file given with `--policy`). 2. `POST /v1/policy/reload` with the admin token. 3. New policy validated and swapped in; audit `policy_reloaded`; SSE `policy` event. |
+| Main flow | 1. Edit `actionguard/policies/default.json` (or the file given with `--policy`). 2. `POST /v1/policy/reload` with the admin token. 3. New policy validated and swapped in; audit `policy_reloaded`; SSE `policy` event. |
 | Alternate flow | 3a. Invalid policy → `400`, and the old policy stays active. |
 
 **UC-6: Monitor live activity**
@@ -291,7 +293,7 @@ Test-case IDs refer to [05-test-plan.md](05-test-plan.md). TC-01 to TC-15 and TC
 | FR-17 | `server.py` `do_GET`, `Store.list/get/stats` | TC-23, TC-25 |
 | FR-18 | `sdk.py` `Guard.protect/check` | TC-11, TC-12, TC-16 to TC-21 |
 | FR-19 | `sdk.py` `Guard.check` | TC-13 |
-| FR-20 | `dashboard/index.html` | TC-30 |
+| FR-20 | `actionguard/dashboard.html` | TC-30 |
 | FR-21 | `server.py` `main` | TC-30 |
 | NFR-1, NFR-2 | `engine.py`, whole stack | Benchmark in [05-test-plan.md §7](05-test-plan.md#7-performance-measurement) |
 | NFR-3 | `server.py` | TC-12, TC-24 |

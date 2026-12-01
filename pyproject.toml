@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "actionguard"
+version = "1.1.0"
+description = "Execution firewall for AI agents: policy-checked, human-approved, audited tool calls"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []  # the core is standard library only
+
+[project.optional-dependencies]
+demo = ["anthropic>=2.15,<3"]  # tested with 2.15.0: beta_tool + tool_runner
+dev = ["ruff>=0.6", "build>=1.2"]
+
+[project.scripts]
+actionguard = "actionguard.server:main"
+
+[tool.setuptools]
+packages = ["actionguard"]
+
+[tool.setuptools.package-data]
+actionguard = ["dashboard.html", "policies/*.json"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]

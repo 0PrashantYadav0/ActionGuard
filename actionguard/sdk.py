@@ -1,26 +1,36 @@
 """Client SDK — the enforcement point that lives inside the agent process.
 
-    guard = Guard(agent="devops-bot")
+    guard = Guard(agent="devops-bot", token=os.environ["ACTIONGUARD_TOKEN"])
 
     @guard.protect("run_shell")
     def run_shell(command): ...
 
 Every call to run_shell now asks the gateway first. Denied -> Blocked is raised and the
-function body never runs. Review -> the call waits for a human. Gateway down -> Blocked
-(fail closed).
+function body never runs. Review -> the call waits for a human, up to max_wait seconds.
+Gateway down or answering nonsense -> Blocked (fail closed).
+
+This is cooperative enforcement: it protects the functions you wrap. An agent that holds the
+raw capability (credentials, a shell) can still call it directly; see docs/04-threat-model.md.
 """
 import functools
+import http.client
 import inspect
 import json
+import os
+import threading
 import time
 import urllib.error
 import urllib.request
+
+STATUSES = {"allowed", "denied", "pending", "approved", "rejected", "expired", "revoked"}
 
 
 class Blocked(Exception):
     def __init__(self, action):
         self.action = action
-        why = "; ".join(r["description"] for r in action.get("reasons", []) if r["effect"] != "allow")
+        reasons = action.get("reasons") if isinstance(action.get("reasons"), list) else []
+        why = "; ".join(str(r.get("description", "")) for r in reasons
+                        if isinstance(r, dict) and r.get("effect") != "allow")
         super().__init__(f"ActionGuard blocked {action.get('tool')} [{action.get('status')}]: {why}")
 
 
@@ -28,49 +38,106 @@ def _local_block(tool, status, why):
     return Blocked({"tool": tool, "status": status, "reasons": [{"effect": "deny", "description": why}]})
 
 
+def _freeze(args, tool):
+    """A private JSON copy of the arguments: what is checked is exactly what runs."""
+    try:
+        return json.loads(json.dumps(args, allow_nan=False))
+    except (TypeError, ValueError) as e:
+        raise _local_block(tool, "invalid-args", f"arguments must be plain JSON values: {e}") from None
+
+
 class Guard:
-    def __init__(self, agent, url="http://127.0.0.1:8700", poll_seconds=1.0, on_pending=None):
+    def __init__(self, agent, url="http://127.0.0.1:8700", token=None, poll_seconds=1.0, max_wait=300.0,
+                 on_pending=None):
         self.agent = agent
         self.url = url.rstrip("/")
+        self.token = token or os.environ.get("ACTIONGUARD_TOKEN")
         self.poll_seconds = poll_seconds
+        self.max_wait = max_wait  # overall limit on waiting for a human, in seconds
         self.on_pending = on_pending  # callback(action) when a human needs to look
+        self._waits = set()  # one Event per approval wait in progress
+        self._waits_lock = threading.Lock()
+
+    def cancel(self):
+        """Stop every approval wait in progress on this guard; those calls raise Blocked.
+        Later calls are not affected."""
+        with self._waits_lock:
+            for ev in self._waits:
+                ev.set()
 
     def _call(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(self.url + path, data=data, method=method,
-                                     headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
         with urllib.request.urlopen(req, timeout=10) as r:
             return json.load(r)
 
+    def _valid(self, action, tool, action_id=None):
+        """Never trust the response shape: anything unexpected blocks the tool."""
+        ok = (isinstance(action, dict) and isinstance(action.get("id"), int) and not isinstance(action["id"], bool)
+              and action.get("status") in STATUSES and action.get("tool") == tool
+              and action.get("agent") == self.agent and action_id in (None, action["id"]))
+        if not ok:
+            raise _local_block(tool, "invalid-response", "gateway returned an invalid or mismatched response")
+        return action
+
     def check(self, tool, **args):
         """Return the final action record if allowed/approved, else raise Blocked."""
+        return self._check(tool, _freeze(args, tool))
+
+    def _check(self, tool, args):
+        deadline = time.monotonic() + self.max_wait
+        cancelled = threading.Event()
+        with self._waits_lock:
+            self._waits.add(cancelled)
         try:
-            action = self._call("POST", "/v1/actions", {"agent": self.agent, "tool": tool, "args": args})
+            action = self._valid(self._call("POST", "/v1/actions",
+                                            {"agent": self.agent, "tool": tool, "args": args}), tool)
             if action["status"] == "pending" and self.on_pending:
                 self.on_pending(action)
             while action["status"] == "pending":
-                time.sleep(self.poll_seconds)
-                action = self._call("GET", f"/v1/actions/{action['id']}")
+                if time.monotonic() >= deadline:
+                    raise _local_block(tool, "approval-timeout", f"no human decision within {self.max_wait}s")
+                if cancelled.wait(self.poll_seconds):
+                    raise _local_block(tool, "cancelled", "approval wait was cancelled")
+                action = self._valid(self._call("GET", f"/v1/actions/{action['id']}"), tool, action["id"])
         except urllib.error.HTTPError as e:
-            raise _local_block(tool, "gateway-error", f"gateway rejected the request: HTTP {e.code} "
-                               f"{e.read().decode(errors='replace')[:200]}") from e
-        except (urllib.error.URLError, OSError) as e:
+            try:
+                detail = str(json.loads(e.read()).get("error", ""))[:200]
+            except (ValueError, AttributeError):
+                detail = ""
+            raise _local_block(tool, "gateway-error", f"gateway rejected the request: HTTP {e.code} {detail}") from e
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             raise _local_block(tool, "gateway-unreachable", f"fail-closed: {e}") from e
-        except (TypeError, ValueError) as e:
-            raise _local_block(tool, "invalid-args", f"arguments are not JSON-serialisable: {e}") from e
+        except ValueError as e:  # body was not JSON
+            raise _local_block(tool, "invalid-response", "gateway returned an invalid response") from e
+        finally:
+            with self._waits_lock:
+                self._waits.discard(cancelled)
         if action["status"] in ("allowed", "approved"):
             return action
         raise Blocked(action)
 
     def protect(self, tool=None):
         def deco(fn):
+            if (inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn)
+                    or inspect.isasyncgenfunction(fn)):
+                raise TypeError(f"ActionGuard can only protect plain synchronous functions; {fn.__name__} is "
+                                "async or a generator, so its body would run after the check")
             sig = inspect.signature(fn)
+            name = tool or fn.__name__
 
             @functools.wraps(fn)
             def wrapper(*a, **kw):
                 bound = sig.bind(*a, **kw)
                 bound.apply_defaults()
-                self.check(tool or fn.__name__, **bound.arguments)
-                return fn(*a, **kw)
+                snapshot = _freeze(dict(bound.arguments), name)
+                self._check(name, snapshot)
+                # Run on a fresh copy of the approved snapshot, not the caller's objects,
+                # which may have been changed while a human was reviewing.
+                approved = inspect.BoundArguments(sig, json.loads(json.dumps(snapshot)))
+                return fn(*approved.args, **approved.kwargs)
             return wrapper
         return deco

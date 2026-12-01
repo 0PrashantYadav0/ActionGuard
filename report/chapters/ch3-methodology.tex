@@ -1,0 +1,484 @@
+% Chapter 3: problem formulation and proposed methodology
+\chapter{Problem Formulation and Proposed Methodology}\label{ch:method}
+\begingroup\setlength{\emergencystretch}{3em}% local to this chapter
+
+% Theorem-like environments (amsthm is not loaded by main.tex).
+\ifdefined\proposition\else\newtheorem{proposition}{Proposition}[chapter]\fi
+\ifdefined\lemma\else\newtheorem{lemma}[proposition]{Lemma}\fi
+\ifdefined\proof\else
+  \newenvironment{proof}{\par\noindent\textit{Proof.}\ }{\hfill$\square$\par\medskip}
+\fi
+
+\tikzset{
+  ag/box/.style={draw, rounded corners=2pt, align=center, font=\small, fill=white,
+                 minimum height=0.95cm, inner sep=3pt},
+  ag/pep/.style={ag/box, fill=blue!8},
+  ag/pdp/.style={ag/box, fill=orange!12},
+  ag/data/.style={ag/box, fill=green!8},
+  ag/ext/.style={ag/box, fill=gray!12},
+  ag/zone/.style={draw, dashed, rounded corners=6pt, inner sep=0.3cm},
+  ag/zonelabel/.style={font=\footnotesize\itshape, anchor=north west, inner sep=3pt},
+  ag/flow/.style={-{Stealth[length=2.2mm]}, thick},
+  ag/elabel/.style={font=\footnotesize, fill=white, inner sep=1.5pt},
+  ag/state/.style={draw, rounded corners=8pt, minimum width=2.2cm, minimum height=0.85cm,
+                   font=\small\ttfamily, fill=white},
+  ag/final/.style={ag/state, double, double distance=1.2pt},
+}
+
+This chapter states the problem formally, fixes the attacker model, and derives the design of ActionGuard from both. Section~\ref{sec:formal} defines actions, policies and the decision function exactly as \code{actionguard/engine.py} computes them, and proves the properties the rest of the report relies on. Sections~\ref{sec:threat} and~\ref{sec:principles} give the threat model and the design principles, Section~\ref{sec:arch} the architecture, Section~\ref{sec:algos} the core algorithms with their cost, Section~\ref{sec:lifecycle} the life cycle of an action, and Section~\ref{sec:evalmethod} the evaluation method used in Chapter~\ref{ch:results}.
+
+% ---------------------------------------------------------------------------
+\section{Problem formulation}\label{sec:formal}
+
+In an AI agent a language model chooses tool calls and a runtime executes them. ActionGuard does not inspect the model, its prompt or its reasoning. It sees only the proposed tool call, and before the call runs it must decide whether the call may run unattended, must wait for a person, or must not run at all.
+
+\subsection{Actions, rules and policies}
+
+Let $\mathcal{P}$ be the set of configured principals. Each $p \in \mathcal{P}$ has a name and a role $\mathit{role}(p) \in \{\mathsf{agent}, \mathsf{reviewer}, \mathsf{admin}\}$, ordered $\mathsf{agent} < \mathsf{reviewer} < \mathsf{admin}$, and is authenticated by a bearer token whose SHA-256 hash appears in the principals file.
+
+\paragraph{Definition 1 (action).} An \emph{action} is a triple $a = (p, t, x)$, where $p$ is the authenticated principal with $\mathit{role}(p) = \mathsf{agent}$, $t$ is a tool name of 1 to 64 word characters, dots, hyphens or colons, and $x$ is a JSON object of at most $10^6$ serialised bytes. We write $x_f$ for the value of field $f$, with $x_f = \bot$ when $f$ is absent or \code{null}.
+
+The principal belongs to the action because the gateway takes it from the credential, never from the request body; a body that names another agent is refused with HTTP 403 before evaluation.
+
+Let $\mathcal{D} = \{\mathsf{allow}, \mathsf{review}, \mathsf{deny}\}$ be the decisions, ordered by strictness $\mathsf{allow} \prec \mathsf{review} \prec \mathsf{deny}$, and let $\mathcal{E} = \mathcal{D} \cup \{\mathsf{flag}\}$ be the rule effects. A $\mathsf{flag}$ rule adds risk but makes no decision.
+
+\paragraph{Definition 2 (rule).} A \emph{rule} is a tuple $r = (G_r, W_r, A_r, e_r, \rho_r)$, where $G_r$ is a non-empty set of glob patterns over tool names; $W_r$ maps field names to regular expressions (the \code{when} predicates), the field name \code{*} standing for the whole argument object; $A_r$ maps field names to finite reals (the \code{above} predicates); $e_r \in \mathcal{E}$ is the effect; and $\rho_r \in \{0, \dots, 100\}$ is the integer risk weight.
+
+\paragraph{Definition 3 (policy).} A \emph{policy} is a tuple $P = (R, d_0, \theta_r, \theta_d, \tau, (n, w))$: a list $R$ of rules with unique identifiers, a default decision $d_0 \in \mathcal{D}$, review and deny thresholds with $0 \le \theta_r \le \theta_d \le 100$, an approval timeout $\tau > 0$ seconds, and a rate limit of at most $n$ actions (a positive integer) per principal in any window of $w > 0$ seconds.
+
+These constraints are enforced, not assumed. The \code{Policy} constructor rejects with a \code{PolicyError} any unknown key, empty or duplicate rule identifier, boolean or non-integer risk, non-finite number (including \code{NaN} and \code{Infinity} in the JSON text), out-of-order threshold, and regular expression that does not compile. A policy that loads therefore satisfies the definitions, and evaluation never meets a malformed value. The constructor also computes the digest $\mathit{dig}(P)$, the SHA-256 hash of the policy's canonical JSON, which is stored with every decision. A policy may also name extra fields to redact; redaction does not affect decisions and is left out of the model.
+
+\subsection{Rule matching}
+
+Let $\mathit{glob}(t, g)$ hold when tool $t$ matches pattern $g$ (Python \code{fnmatch}) and $\mathit{search}(\varphi, s)$ when the case-insensitive expression $\varphi$ matches somewhere in string~$s$. The string view of field $f$ is $v_{\code{*}}(x) = \mathit{canon}(x)$, the JSON serialisation of $x$ with sorted keys, and $v_f(x) = \mathit{str}(x_f)$ otherwise, or $\bot$ when $x_f = \bot$. Let $\mathit{num}(v)$ be the floating-point conversion of $v$, undefined when conversion fails.
+
+\paragraph{Definition 4 (match).} Rule $r$ matches action $a = (p, t, x)$ when
+\begin{equation}\label{eq:match}
+\begin{aligned}
+  \mathit{match}(r, a) \iff{} & \bigl(\exists g \in G_r : \mathit{glob}(t, g)\bigr)\\
+  \wedge{} & \bigl(\forall (f, \varphi) \in W_r : v_f(x) \ne \bot \wedge \mathit{search}(\varphi, v_f(x))\bigr)\\
+  \wedge{} & \bigl(\forall (f, c) \in A_r : \mathit{num}(x_f) \text{ is defined} \wedge \neg\bigl(\mathit{num}(x_f) \le c\bigr)\bigr).
+\end{aligned}
+\end{equation}
+The \code{above} predicate is written as the negation of $\le$ because that is what the code tests. For ordinary numbers it means $\mathit{num}(x_f) > c$, but a value that converts to \code{NaN} also satisfies it, since $\mathit{NaN} \le c$ is false. An agent that sends \code{"amount": "nan"} therefore triggers \code{review-large-payment} instead of slipping under it. A missing or non-numeric field makes the predicate false; that case is caught by the default decision (Proposition~\ref{prop:failsafe}).
+
+\subsection{The decision function}
+
+The engine holds two pieces of mutable state: the lockdown flag $L$ and, per principal $p$, a queue $Q_p$ of recent evaluation times. At time $\mathit{now}$ the rate-limit step sets $Q_p \leftarrow \{ s \in Q_p : \mathit{now} - s \le w \} \cup \{\mathit{now}\}$ and reports $\mathit{over}(p) \iff |Q_p| > n$. Every evaluation that reaches this step is counted, including those that end in denial.
+
+\paragraph{Definition 5 (decision).} Given $P$ and state $(L, Q)$, the engine computes $D(a) = (d, \rho, \mathit{reasons})$ for $a = (p, t, x)$ as follows.
+\begin{enumerate}[label=(\roman*)]
+  \item If $L$ is set, $D(a) = (\mathsf{deny}, 100)$ with reason \code{lockdown}; $Q_p$ is not touched.
+  \item Otherwise update $Q_p$; if $\mathit{over}(p)$, $D(a) = (\mathsf{deny}, 100)$ with reason \code{rate-limit}.
+  \item Otherwise let $M = \{ r \in R : \mathit{match}(r, a) \}$ and $M^{\ast} = \{ r \in M : e_r \ne \mathsf{flag} \}$. The provisional decision is $d' = \max_{\prec} \{ e_r : r \in M^{\ast} \}$ if $M^{\ast} \ne \emptyset$, and $d' = d_0$ otherwise (reason \code{default}).
+  \item The risk sums the weights of \emph{all} matched rules, flag rules included: $\rho = \min\bigl(100, \sum_{r \in M} \rho_r\bigr)$.
+  \item The thresholds adjust the decision:
+  \begin{equation}\label{eq:thresh}
+    d = g(d', \rho) =
+    \begin{cases}
+      \mathsf{deny} & \text{if } \rho \ge \theta_d,\\
+      \mathsf{review} & \text{if } \theta_r \le \rho < \theta_d \text{ and } d' = \mathsf{allow},\\
+      d' & \text{otherwise}.
+    \end{cases}
+  \end{equation}
+\end{enumerate}
+The reasons list has one entry per matched rule in file order, plus the synthetic entry where one applies, and the result carries $\mathit{dig}(P)$. The engine reads the policy reference once per call, so a concurrent reload yields a decision made wholly under the old policy or wholly under the new one.
+
+For example, under the default policy \code{read\_file(path=".env")} matches \code{allow-workspace-reads} (allow, weight 0) and \code{flag-env-file} (flag, weight 60). Then $d' = \mathsf{allow}$ and $\rho = 60$, and since $\theta_r = 50 \le 60 < 90 = \theta_d$ the decision is $\mathsf{review}$.
+
+\subsection{Properties}
+
+\begin{lemma}\label{lem:gmono}
+The threshold map $g$ is monotone: if $d'_1 \preceq d'_2$ and $\rho_1 \le \rho_2$, then $g(d'_1, \rho_1) \preceq g(d'_2, \rho_2)$.
+\end{lemma}
+\begin{proof}
+For fixed $\rho$, $g$ returns $\mathsf{deny}$, or lifts $\mathsf{allow}$ to $\mathsf{review}$ and keeps stricter values, or returns $d'$; each preserves $\preceq$. For fixed $d'$, raising $\rho$ moves through the bands below $\theta_r$, between the thresholds, and at or above $\theta_d$, whose results never decrease.
+\end{proof}
+
+\begin{proposition}[Monotonicity]\label{prop:mono}
+Let $P'$ be $P$ plus one rule $r^{\dagger}$ with $\mathit{match}(r^{\dagger}, a)$ and $e_{r^{\dagger}} \in \{\mathsf{deny}, \mathsf{flag}\}$. From the same state $(L, Q)$, $D_P(a) \preceq D_{P'}(a)$ and $\rho_P(a) \le \rho_{P'}(a)$.
+\end{proposition}
+\begin{proof}
+Steps (i) and (ii) do not depend on the rules. Otherwise $M' = M \cup \{r^{\dagger}\}$ and, as $\rho_{r^{\dagger}} \ge 0$, $\rho' \ge \rho$. If $e_{r^{\dagger}} = \mathsf{deny}$ then $d' = \mathsf{deny}$, which $g$ never lowers. If $e_{r^{\dagger}} = \mathsf{flag}$ then $M'^{\ast} = M^{\ast}$, so $d'$ is unchanged, and Lemma~\ref{lem:gmono} gives the claim.
+\end{proof}
+
+The restriction to deny and flag rules is essential. A new matching $\mathsf{allow}$ rule can make a decision more permissive, because it replaces the default $d_0$ when no deciding rule matched before. Allow rules widen what runs without a person and deny or flag rules only narrow it, which is why the default policy writes its allow rules as anchored allow-lists. The proposition also shows that rule order does not affect the decision, unlike a first-match firewall.
+
+\begin{proposition}[Fail-safe default]\label{prop:failsafe}
+Let $d_0 \in \{\mathsf{review}, \mathsf{deny}\}$, as in the shipped policy. If $D(a) = \mathsf{allow}$, then lockdown is off and $p$ is within its rate limit, some matched rule has effect $\mathsf{allow}$, no matched rule has effect $\mathsf{review}$ or $\mathsf{deny}$, and $\rho(a) < \theta_r$.
+\end{proposition}
+\begin{proof}
+Steps (i) and (ii) return $\mathsf{deny}$. If $M^{\ast} = \emptyset$ then $d' = d_0 \succ \mathsf{allow}$ and $g$ cannot lower it, so $M^{\ast}$ is non-empty with maximum $\mathsf{allow}$. If $\rho \ge \theta_r$ then $g(\mathsf{allow}, \rho) \ne \mathsf{allow}$.
+\end{proof}
+
+An action therefore runs unattended only on positive evidence that it is routine. An unknown tool, a misspelt field, a new obfuscation of a destructive command or a missing \code{above} field all fall to the default and reach a person.
+
+\begin{proposition}[Determinism]\label{prop:det}
+For fixed $P$, $L$, $Q_p$ and $\mathit{now}$, the decision $d$ and risk $\rho$ are functions of $a$ and do not depend on the order of the rules.
+\end{proposition}
+\begin{proof}
+No step uses randomness or outside input; glob and regular-expression matching are deterministic; $\mathit{canon}$ sorts keys, so the \code{*} view ignores field order. The decision is a maximum over a set and the risk is a sum. Only the order of the reasons list follows the file.
+\end{proof}
+
+Determinism makes the policy testable: each regression test in Chapter~\ref{ch:design} fixes an input and the exact verdict it must get. The engine accepts $\mathit{now}$ as a parameter so that tests can also fix the rate limiter's clock.
+
+\begin{proposition}[Execution guard]\label{prop:exec}
+Let $f$ be a synchronous function wrapped with \code{Guard.protect}. The body of $f$ runs on arguments $\hat{x}$ only if the gateway returned, for an action with the same tool and agent, status \code{allowed}, or status \code{approved} set by a reviewer before the action's deadline while lockdown was off. In both cases $\hat{x}$ is a fresh copy of the JSON snapshot that was checked.
+\end{proposition}
+\begin{proof}
+The wrapper calls $f$ only after the check returns, and the check returns only for a validated response with status \code{allowed} or \code{approved}; any other status, HTTP or network error, or invalid response raises \code{Blocked}. The store writes \code{allowed} only when inserting an action whose decision is $\mathsf{allow}$, and \code{approved} only through one conditional \code{UPDATE} whose predicate requires \code{status='pending'}, \code{deadline > now} and no lockdown setting. Expiry and lockdown revocation hold the same store lock and touch only \code{pending} rows, so at most one transition leaves \code{pending}. The wrapper builds the call from a deep copy of the frozen snapshot, not from the caller's objects.
+\end{proof}
+
+The proposition holds only for wrapped tools. Enforcement is cooperative, and code that calls a capability without the SDK is outside it (assumption A1 below).
+
+% ---------------------------------------------------------------------------
+\section{Threat model}\label{sec:threat}
+
+The project's threat model applies STRIDE to ActionGuard and to the agent around it and lists 23 threats with mitigations and residual risk. Table~\ref{tab:attackers} keeps the four attacker profiles and maps each to the OWASP Top~10 for LLM Applications~\cite{owasp2025llm}, to MITRE ATLAS~\cite{mitreatlas}, and to the mechanism that answers it. ATK-1 is the adversary the policy engine is built for; ATK-2 and ATK-3 bound what the system can promise; ATK-4 is not malicious, but a looping agent does the same kind of damage.
+
+\begin{table}[htbp]
+\centering
+\caption{Attacker profiles, their mapping to OWASP LLM risks and MITRE ATLAS tactics, and the ActionGuard mechanism that answers each.}\label{tab:attackers}
+\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+ID & Profile and capabilities & OWASP / ATLAS & Mechanism in ActionGuard \\
+\midrule
+ATK-1 & Prompt-injected agent: controls tool name and arguments, holds only its own agent token & LLM01, LLM06; credential access, exfiltration, impact & Deny rules over the whole argument object; default \code{review}; agent tokens cannot approve \\
+ATK-2 & Malicious insider: shell on the gateway host, write access to database and policy, may hold an admin token & Defence evasion (log tampering) & Hash-chained audit ledger; policy digest on every decision; admin-only reload \\
+ATK-3 & Compromised agent host: arbitrary code as the agent's OS user & LLM06; credential access & Hashed tokens; per-agent identity and isolation; SDK bypass out of scope \\
+ATK-4 & Faulty agent: loops, hallucinated destructive commands & LLM10; impact & Per-principal rate limit; kill switch \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Of the OWASP risks, LLM01 (prompt injection) is the usual cause: text from a web page, e-mail or file steers the model into a harmful call. ActionGuard does not detect the injection; it limits the consequences. LLM06 (excessive agency) is the core target, since mediation, narrow allow-lists and human approval cut an agent's functionality, permission and autonomy back to what its task needs. LLM10 (unbounded consumption) covers runaway loops, which the rate limit stops. In ATLAS terms, ActionGuard acts after the initial access by LLM prompt injection (AML.T0051), on the credential-access, exfiltration and impact tactics that an injected agent pursues through its tools.
+
+The guarantees of Section~\ref{sec:formal} rest on six assumptions.
+\begin{enumerate}[label=A\arabic*.]
+  \item \textbf{Cooperative SDK.} Every tool that matters goes through the SDK: it is wrapped by \code{protect}, or it runs only after a successful \code{check}. Code that calls the capability directly (ATK-3) is out of scope; placing tools behind the gateway or in a sandbox is future work.
+  \item \textbf{Trusted gateway.} The gateway process and its configuration are outside the agent's control; the agent reaches it only through the HTTP API with its own token.
+  \item \textbf{Trusted policy author.} Regular expressions come from the administrator, never from requests.
+  \item \textbf{Honest but fallible reviewers.} Social engineering of a reviewer remains a risk, so the dashboard shows rule identifiers and risk next to the buttons.
+  \item \textbf{Loopback deployment.} The prototype listens on \code{127.0.0.1} without TLS.
+  \item \textbf{No injection detection.} ActionGuard limits what an injected agent can do; it does not classify text.
+\end{enumerate}
+
+% ---------------------------------------------------------------------------
+\section{Design principles}\label{sec:principles}
+
+ActionGuard is an access-control system for a new kind of subject, so it takes its principles from classic access control. Four of Saltzer and Schroeder's principles~\cite{saltzer1975} shape the design directly.
+
+\textbf{Complete mediation.} Every call to a wrapped tool is evaluated afresh; no verdict is cached, so two identical calls produce two evaluations, two records and two audit entries. Lockdown is checked first, so the kill switch acts on the next call.
+
+\textbf{Fail-safe defaults.} The shipped default is \code{review}, so by Proposition~\ref{prop:failsafe} only an allow rule lets a call run unattended. The failure paths follow the same rule: an unreachable gateway, an HTTP error, a malformed response, an unanswered approval and an invalid policy reload all end in the stricter outcome.
+
+\textbf{Least privilege.} An agent token can submit actions under its own name and read its own records. A reviewer can also read all records and approve or reject. Only an admin can engage the kill switch or reload the policy or principals. Allow rules grant narrow capabilities, such as a fixed set of read-only shell commands, not whole tools.
+
+\textbf{Separation of privilege.} A high-impact action needs two parties: the agent that proposes it and a reviewer whose credential the agent does not hold, so an injected agent cannot approve its own request.
+
+Anderson's \emph{reference monitor}~\cite{anderson1972} must be always invoked, tamper-proof and small enough to verify. The engine is 190 lines with no input or output, and the core uses only the Python standard library. The gateway runs outside the agent's process, but an insider with database access can still alter records, which the hash chain detects but does not prevent; and the monitor is always invoked only for wrapped tools (A1).
+
+The architecture follows the XACML split~\cite{oasis2013xacml} between a \emph{policy enforcement point} (PEP) that intercepts requests and enforces outcomes, and a \emph{policy decision point} (PDP) that evaluates the policy. The PEP is the SDK in the agent process and the PDP is the engine in the gateway, so the policy, approvals and audit log live in memory the agent cannot write, and one gateway serves many agents. The combining rule of Definition~5 is XACML's \emph{deny-overrides} with an additive risk score on top.
+
+% ---------------------------------------------------------------------------
+\section{Proposed approach and system architecture}\label{sec:arch}
+
+The approach places a decision between the model's choice of a tool call and its execution. Figure~\ref{fig:arch} shows the components and the trust boundaries they sit in. A call passes through five steps.
+\begin{enumerate}
+  \item \textbf{Interception.} The wrapper binds the call's arguments to the function signature, freezes them into a JSON snapshot and submits it with the agent's bearer token.
+  \item \textbf{Decision.} The gateway authenticates the principal, validates tool name and arguments, and evaluates the original arguments with the engine.
+  \item \textbf{Recording.} The gateway redacts secrets from a copy of the arguments and writes the action row and its \code{evaluated} audit event in one SQLite transaction, before the tool can run.
+  \item \textbf{Approval.} A \code{review} decision becomes \code{pending} with deadline $\mathit{ts} + \tau$. Reviewers see it through a Server-Sent Events stream and approve or reject it; a worker expires unanswered actions.
+  \item \textbf{Enforcement.} The SDK polls until the status leaves \code{pending} and runs the function body only for \code{allowed} or \code{approved}, on a fresh copy of the snapshot. Any other outcome raises \code{Blocked}.
+\end{enumerate}
+
+\begin{figure}[tbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+  % agent side
+  \node[ag/ext, minimum width=2.8cm]  (inj)   at (2.3, 8.3) {Untrusted content\\(web, e-mail, files)};
+  \node[ag/box, minimum width=2.8cm]  (llm)   at (2.3, 5.8) {LLM agent\\(model + runtime)};
+  \node[ag/pep, minimum width=2.8cm]  (sdk)   at (2.3, 4.0) {Guard SDK\\(PEP)};
+  \node[ag/box, minimum width=2.8cm]  (tools) at (2.3, 1.5) {Wrapped tool\\functions};
+  \node[ag/ext, minimum width=2.8cm]  (ext)   at (2.3,-3.4) {External systems\\(shell, DB, network,\\payments)};
+  % gateway
+  \node[ag/box, minimum width=5.8cm, minimum height=1.8cm] (api) at (10.7, 4.6)
+       {HTTP API (\texttt{ThreadingHTTPServer})\\authentication, roles, CSRF check,\\input validation, SSE stream};
+  \node[ag/pdp, minimum width=2.6cm]  (eng)   at (9.1, 2.5) {Policy engine\\(PDP)};
+  \node[ag/box, minimum width=2.6cm]  (red)   at (12.3,2.5) {Redactor};
+  \node[ag/data, minimum width=2.6cm] (act)   at (9.1, 0.7) {Action store\\(\texttt{actions})};
+  \node[ag/data, minimum width=2.6cm] (aud)   at (12.3,0.7) {Audit ledger\\(hash chain)};
+  \node[draw, rounded corners=3pt, fit=(act)(aud), inner sep=0.15cm] (store) {};
+  \node[font=\footnotesize, anchor=north] at (store.south) {Store};
+  \node[ag/box, minimum width=2.2cm]  (wrk)   at (9.1,-1.2) {Expiry worker\\(every 1\,s)};
+  % host files
+  \node[ag/data, minimum width=2.6cm] (pol)   at (9.1,-3.4) {Policy and\\principals JSON};
+  \node[ag/data, minimum width=2.6cm] (db)    at (12.3,-3.4) {\texttt{actionguard.db}\\(SQLite)};
+  % people
+  \node[ag/box, minimum width=2.9cm]  (dash)  at (18.4, 5.25) {Dashboard\\(reviewer, admin)};
+  \node[ag/box, minimum width=2.9cm]  (adm)   at (18.4, 3.95) {Admin client\\(lockdown, reload)};
+  % trust boundaries
+  \begin{scope}[on background layer]
+    \node[ag/zone, fit={(inj)(0.9,9.6)}, fill=red!3] (z1) {};
+    \node[ag/zone, fit={(llm)(sdk)(tools)(0.9,6.7)}, fill=red!3] (z2) {};
+    \node[ag/zone, fit={(api)(eng)(red)(store)(wrk)(7.1,6.3)}, fill=blue!3] (z3) {};
+    \node[ag/zone, fit={(pol)(db)(8.2,-2.6)}, fill=green!3] (z4) {};
+    \node[ag/zone, fit={(dash)(adm)(17.4,6.3)}, fill=yellow!6] (z5) {};
+  \end{scope}
+  \node[ag/zonelabel] at (z1.north west) {TB-1 untrusted};
+  \node[ag/zonelabel] at (z2.north west) {TB-2 agent process};
+  \node[ag/zonelabel] at (z3.north west) {TB-3 gateway process (trusted)};
+  \node[ag/zonelabel] at (z4.north west) {TB-4 host files};
+  \node[ag/zonelabel] at (z5.north west) {TB-5 browser};
+  % flows
+  \draw[ag/flow, dashed, red!70!black] ([xshift=1.0cm]inj.south) -- node[ag/elabel, right] {injection} ([xshift=1.0cm]llm.north);
+  \draw[ag/flow] (llm) -- node[ag/elabel, right] {tool call $t(x)$} (sdk);
+  \draw[ag/flow] (sdk) -- node[ag/elabel, left, align=right] {only if\\allowed or\\approved} (tools);
+  \draw[ag/flow] (tools) -- (ext);
+  \draw[ag/flow] ([yshift=7pt]sdk.east) -- node[ag/elabel, above] {POST \texttt{/v1/actions}} ([yshift=7pt]sdk.east -| api.west);
+  \draw[ag/flow] ([yshift=-7pt]sdk.east -| api.west) -- node[ag/elabel, below] {status; GET to poll} ([yshift=-7pt]sdk.east);
+  \draw[ag/flow] (eng.north |- api.south) -- node[ag/elabel, right] {$(p,t,x)$} (eng);
+  \draw[ag/flow] (red.north |- api.south) -- node[ag/elabel, right] {$x$} (red);
+  \draw[ag/flow] (eng) -- node[ag/elabel, right] {verdict} (eng |- store.north);
+  \draw[ag/flow] (red) -- node[ag/elabel, right] {redacted $x$} (red |- store.north);
+  \draw[ag/flow] (wrk) -- (wrk |- store.south);
+  \draw[ag/flow] (aud |- store.south) -- (db);
+  \draw[ag/flow] (pol.west) -- ++(-0.75,0) |- node[ag/elabel, pos=0.25, left] {load, reload} (eng.west);
+  \draw[ag/flow] ([yshift=4pt]dash.west) -- node[ag/elabel, above] {approve, reject} ([yshift=4pt]dash.west -| api.east);
+  \draw[ag/flow] ([yshift=-8pt]dash.west -| api.east) -- node[ag/elabel, below] {SSE events} ([yshift=-8pt]dash.west);
+  \draw[ag/flow] (adm.west) -- (adm.west -| api.east);
+\end{tikzpicture}}
+\caption{ActionGuard architecture. The SDK in the agent process is the policy enforcement point; the engine in the gateway is the policy decision point. Dashed regions are the trust boundaries TB-1 to TB-5 of the threat model.}\label{fig:arch}
+\end{figure}
+
+Three boundary crossings carry the weight. TB-2 to TB-3 is the agent's only path into the gateway and carries an action and the agent's own token, nothing more. TB-5 to TB-3 is the reviewer's path; it uses a separate credential (a session cookie with a CSRF check, or a bearer token), so a token leaked from the agent side cannot cross it. TB-3 to TB-4 is persistence, protected by transactions and the hash chain, but not against an insider who can write the file.
+
+% ---------------------------------------------------------------------------
+\section{Algorithms}\label{sec:algos}
+
+The pseudocode below follows the source closely. Small capitals denote procedures and \code{typewriter} denotes fields, statuses or SQL.
+
+\subsection{Policy evaluation}
+
+Algorithm~\ref{alg:eval} implements Definition~5. Its lock protects only the rate-limit queues, which the gateway's request threads share.
+
+\begin{algorithm}[tbp]
+\caption{Policy evaluation, \textsc{Evaluate}$(p, t, x)$ (engine.py)}\label{alg:eval}
+\small
+\begin{algorithmic}[1]
+\Require validated policy $P = (R, d_0, \theta_r, \theta_d, \tau, (n, w))$, lockdown flag $L$, queues $Q$
+\State $\mathit{now} \gets \Call{Clock}{}$;\ $P \gets$ current policy \Comment{one snapshot for the whole call}
+\If{$L$}
+  \State \Return $(\mathsf{deny}, 100, [\code{lockdown}], \mathit{dig}(P))$
+\EndIf
+\State \textbf{with} rate-limit lock:
+\State \hspace{\algorithmicindent} \textbf{while} $Q_p \ne \emptyset$ \textbf{and} $\mathit{now} - \mathit{front}(Q_p) > w$ \textbf{do} pop front of $Q_p$
+\State \hspace{\algorithmicindent} append $\mathit{now}$ to $Q_p$
+\If{$|Q_p| > n$}
+  \State \Return $(\mathsf{deny}, 100, [\code{rate-limit}], \mathit{dig}(P))$
+\EndIf
+\State $M \gets [\, r \in R : \Call{Match}{r, t, x} \,]$ \Comment{all rules, file order}
+\State $E \gets \{ e_r : r \in M,\ e_r \ne \mathsf{flag} \}$
+\State \textbf{if} $E \ne \emptyset$ \textbf{then} $d \gets \max_{\prec} E$ \textbf{else} $d \gets d_0$
+\State $\rho \gets \min(100, \sum_{r \in M} \rho_r)$
+\If{$\rho \ge \theta_d$}
+  \State $d \gets \mathsf{deny}$
+\ElsIf{$\rho \ge \theta_r$ \textbf{and} $d = \mathsf{allow}$}
+  \State $d \gets \mathsf{review}$
+\EndIf
+\State \Return $(d, \rho, \mathit{reasons}(M), \mathit{dig}(P))$
+\Statex
+\Function{Match}{$r, t, x$}
+  \If{no $g \in G_r$ has $\Call{Glob}{t, g}$} \State \Return \textbf{false} \EndIf
+  \ForAll{$(f, \varphi) \in W_r$}
+    \State $v \gets \mathit{canon}(x)$ \textbf{if} $f = \code{*}$ \textbf{else} $x_f$
+    \If{$v = \bot$ \textbf{or not} $\Call{Search}{\varphi, \mathit{str}(v)}$} \State \Return \textbf{false} \EndIf
+  \EndFor
+  \ForAll{$(f, c) \in A_r$}
+    \If{$\mathit{num}(x_f)$ undefined \textbf{or} $\mathit{num}(x_f) \le c$} \Comment{NaN passes}
+      \State \Return \textbf{false}
+    \EndIf
+  \EndFor
+  \State \Return \textbf{true}
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Cost.} Let $|R|$ be the number of rules and $L = |\mathit{canon}(x)|$. Glob matching on a name of at most 64 characters takes constant time. Each \code{when} predicate runs one search over at most $L$ characters, and a \code{*} predicate first serialises $x$ in $O(L)$. With a bounded number of predicates per rule (the default policy has 19 rules with at most two \code{when} fields each), evaluation does $O(|R| \cdot L)$ regular-expression work. This assumes each search is linear in its input; Python's backtracking engine can be slower on pathological patterns, which is why patterns come only from the administrator (A3). The rate-limit step is amortised $O(1)$, since each timestamp is appended once and removed at most once. Evaluation does no input or output.
+
+\subsection{Atomic approval}
+
+Three events race for a pending action: a reviewer's decision, the deadline, and the kill switch. Version~1.0 expired overdue actions and then approved in two separate steps, which left a window in which an overdue action could be approved. Algorithm~\ref{alg:approve} closes it by putting all three conditions into the predicate of one \code{UPDATE}.
+
+\begin{algorithm}[tbp]
+\caption{Approval, expiry and lockdown revocation (store.py)}\label{alg:approve}
+\small
+\begin{algorithmic}[1]
+\Function{Resolve}{$\mathit{id}, \mathit{approve}, \mathit{by}$} \Comment{$\mathit{by}$ comes from the credential}
+  \State $s \gets \code{approved}$ \textbf{if} $\mathit{approve}$ \textbf{else} \code{rejected};\ $\mathit{now} \gets \Call{Clock}{}$
+  \State \textbf{with} store lock, \textbf{in one transaction}:
+  \State \hspace{\algorithmicindent} $k \gets$ \code{UPDATE actions SET status=}$s$\code{, decided\_by=}$\mathit{by}$\code{, decided\_at=}$\mathit{now}$
+  \State \hspace{\algorithmicindent}\hspace{\algorithmicindent} \code{WHERE id=}$\mathit{id}$ \code{AND status='pending' AND deadline >} $\mathit{now}$
+  \State \hspace{\algorithmicindent}\hspace{\algorithmicindent} \code{AND (}$\neg\mathit{approve}$ \code{OR lockdown setting} $\ne$ \code{'1')}
+  \State \hspace{\algorithmicindent} \textbf{if} $k = 1$ \textbf{then} \Call{Append}{$\mathit{id}, s, \{\mathit{by}\}$}
+  \If{$k = 1$}
+    \State publish the row on the event stream; \Return the row
+  \Else
+    \State \Return $\bot$ \Comment{HTTP 409}
+  \EndIf
+\EndFunction
+\Statex
+\Procedure{ExpireStale}{} \Comment{background worker, every second}
+  \State \textbf{with} store lock, \textbf{in one transaction}:
+  \State \hspace{\algorithmicindent} \textbf{for each} row with \code{status='pending'} \textbf{and} \code{deadline} $\le \mathit{now}$ \textbf{do}
+  \State \hspace{\algorithmicindent}\hspace{\algorithmicindent} set \code{status='expired'}, \code{decided\_by='timeout'};\ \Call{Append}{$\mathit{id}, \code{expired}, \cdot$}
+\EndProcedure
+\Statex
+\Procedure{SetLockdown}{$\mathit{on}, \mathit{by}$} \Comment{admin only}
+  \State \textbf{with} gateway lock \textbf{and} store lock, \textbf{in one transaction}:
+  \State \hspace{\algorithmicindent} upsert setting \code{lockdown} $\gets \mathit{on}$;\ \Call{Append}{$\bot, \code{lockdown\_on/off}, \{\mathit{by}\}$}
+  \State \hspace{\algorithmicindent} \textbf{if} $\mathit{on}$ \textbf{then for each} pending row: set \code{status='revoked'};\ \Call{Append}{$\mathit{id}, \code{revoked}, \cdot$}
+  \State engine flag $L \gets \mathit{on}$
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+The three procedures share one re-entrant store lock and each runs in one SQLite transaction, so they are serialised and each commits its state change together with its audit events or not at all. \textsc{Resolve} costs $O(\log N)$ for $N$ stored actions, as the row and the lockdown setting are found through primary keys. \textsc{ExpireStale} and \textsc{SetLockdown} scan for pending rows in $O(N)$, since \code{status} is not indexed. Rejection stays possible during lockdown because it can only make the outcome stricter.
+
+\subsection{Hash-chained audit ledger}
+
+Every state change appends an audit event in the same transaction, and each event stores its predecessor's hash, after the linked time-stamping of Haber and Stornetta~\cite{haber1991} and the secure logs of Schneier and Kelsey~\cite{schneier1999}. Algorithm~\ref{alg:chain} gives append and verification.
+
+\begin{algorithm}[tbp]
+\caption{Hash-chain append and verification (store.py)}\label{alg:chain}
+\small
+\begin{algorithmic}[1]
+\State $\mathit{GENESIS} \gets$ 64 zero characters
+\Function{H}{$\mathit{prev}, \mathit{ts}, \mathit{aid}, \mathit{ev}, \mathit{data}$}
+  \State \Return $\mathrm{SHA256}\bigl(\mathrm{JSON}([\mathit{prev}, \mathit{ts}, \mathit{aid}, \mathit{ev}, \mathit{data}])\bigr)$ in hexadecimal
+\EndFunction
+\Procedure{Append}{$\mathit{aid}, \mathit{ev}, \mathit{obj}$} \Comment{caller holds the store lock and a transaction}
+  \State $\mathit{prev} \gets$ \code{hash} of the row with the largest \code{seq}, or $\mathit{GENESIS}$ if none
+  \State $\mathit{ts} \gets \Call{Clock}{}$;\ $\mathit{data} \gets \mathrm{JSON}_{\text{sorted keys}}(\mathit{obj})$
+  \State insert $(\mathit{ts}, \mathit{aid}, \mathit{ev}, \mathit{data}, \mathit{prev}, \Call{H}{\mathit{prev}, \mathit{ts}, \mathit{aid}, \mathit{ev}, \mathit{data}})$
+\EndProcedure
+\Function{Verify}{}
+  \State $\mathit{prev} \gets \mathit{GENESIS}$;\ $c \gets 0$
+  \ForAll{rows $e$ of \code{audit} in increasing \code{seq}}
+    \If{$e.\code{prev\_hash} \ne \mathit{prev}$ \textbf{or} $e.\code{hash} \ne \Call{H}{\mathit{prev}, e.\mathit{ts}, e.\mathit{aid}, e.\mathit{ev}, e.\mathit{data}}$}
+      \State \Return $(\textbf{false}, \text{broken at } e.\code{seq}, \text{checked } c)$
+    \EndIf
+    \State $\mathit{prev} \gets e.\code{hash}$;\ $c \gets c + 1$
+  \EndFor
+  \State \Return $(\textbf{true}, \text{checked } c, \text{head } \mathit{prev})$
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+Appending costs $O(\log N)$ for $N$ entries plus one hash. Verification is $O(N)$ in time, one SHA-256 per entry, and currently also $O(N)$ in memory because it loads all rows first. Editing any field of entry $i$ changes its recomputed hash, and rewriting the stored hash breaks the link from entry $i+1$, so \textsc{Verify} reports the first altered entry. The chain is unkeyed and its head is not published, so an insider who recomputes all later hashes, or truncates the tail, goes undetected. External anchoring of the head, as in tamper-evident logging~\cite{crosby2009} and Certificate Transparency~\cite{rfc6962}, is future work.
+
+\subsection{SDK check}
+
+Algorithm~\ref{alg:sdk} is the enforcement point. It treats gateway responses as untrusted input, bounds the wait for a person, and runs the tool on exactly the arguments that were checked.
+
+\begin{algorithm}[tbp]
+\caption{SDK enforcement, \textsc{Protect} and \textsc{Check} (sdk.py)}\label{alg:sdk}
+\small
+\begin{algorithmic}[1]
+\Function{Protect}{$f, t$} \Comment{rejects async and generator functions at decoration time}
+  \State \Return wrapper: on call $f(\mathit{args})$:
+  \State \hspace{\algorithmicindent} $b \gets$ bind $\mathit{args}$ to the signature of $f$, applying defaults
+  \State \hspace{\algorithmicindent} $\hat{x} \gets \mathrm{JSONdecode}(\mathrm{JSONencode}(b))$ \Comment{\code{Blocked} if not plain JSON or NaN}
+  \State \hspace{\algorithmicindent} \Call{Check}{$t, \hat{x}$}
+  \State \hspace{\algorithmicindent} \Return $f$ called with a fresh deep copy of $\hat{x}$
+\EndFunction
+\Statex
+\Function{Check}{$t, \hat{x}$}
+  \State $T \gets \Call{Monotonic}{} + \mathit{max\_wait}$
+  \State $a \gets \Call{Valid}{\text{POST } \code{/v1/actions}\ \{\mathit{agent}, t, \hat{x}\}}$
+  \While{$a.\mathit{status} = \code{pending}$}
+    \If{$\Call{Monotonic}{} \ge T$} \State \textbf{raise} \code{Blocked}(\code{approval-timeout}) \EndIf
+    \If{cancel event set within $\mathit{poll\_seconds}$} \State \textbf{raise} \code{Blocked}(\code{cancelled}) \EndIf
+    \State $a \gets \Call{Valid}{\text{GET } \code{/v1/actions/}a.\mathit{id},\ \text{expected id } a.\mathit{id}}$
+  \EndWhile
+  \If{$a.\mathit{status} \in \{\code{allowed}, \code{approved}\}$} \State \Return $a$ \EndIf
+  \State \textbf{raise} \code{Blocked}$(a)$
+  \Statex \hspace{\algorithmicindent}\textit{On HTTP error, network error or non-JSON body: \textbf{raise} \code{Blocked} (fail closed).}
+\EndFunction
+\Statex
+\Function{Valid}{$a$, expected id $i$}
+  \If{$a$ is an object \textbf{and} $a.\mathit{id}$ is an integer \textbf{and} $a.\mathit{status}$ is a known status \textbf{and} $a.\mathit{tool} = t$ \textbf{and} $a.\mathit{agent} = \mathit{agent}$ \textbf{and} $i \in \{\bot, a.\mathit{id}\}$}
+    \State \Return $a$
+  \EndIf
+  \State \textbf{raise} \code{Blocked}(\code{invalid-response})
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+The local cost is $O(L)$ for the snapshot and the copy. Waiting is bounded by $\mathit{max\_wait}$ (300\,s by default) in the client and by $\tau$ (120\,s in the default policy) in the gateway, whichever ends first. The snapshot matters because a caller may keep references to the argument objects and change them while a reviewer reads the request; executing a private copy means the reviewer approves exactly what will run.
+
+% ---------------------------------------------------------------------------
+\section{Action life cycle}\label{sec:lifecycle}
+
+Each action record has a \code{decision}, fixed at evaluation, and a \code{status}, which can change once. Figure~\ref{fig:states} shows the state machine. Only \code{pending} has outgoing transitions, each a conditional update guarded by \code{status='pending'} under the store lock, so the first transition wins and later attempts find nothing to update. The statuses \code{expired} and \code{revoked} mean the same to the SDK as \code{denied}; they are kept apart so that the audit trail records why an action did not run.
+
+\begin{figure}[tbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[font=\small]
+  \node[circle, fill=black, inner sep=2.5pt] (start) at (-2.2, 0) {};
+  \node[ag/state, fill=gray!10] (sub) at (0, 0) {submitted};
+  \node[ag/final, fill=green!10] (allowed) at (4.6, 2.3) {allowed};
+  \node[ag/state, fill=yellow!15] (pending) at (4.6, 0) {pending};
+  \node[ag/final, fill=red!10] (denied) at (4.6,-2.3) {denied};
+  \node[ag/final, fill=green!10] (approved) at (12.6, 2.7) {approved};
+  \node[ag/final, fill=red!10] (rejected) at (12.6, 0.9) {rejected};
+  \node[ag/final, fill=red!10] (expired) at (12.6,-0.9) {expired};
+  \node[ag/final, fill=red!10] (revoked) at (12.6,-2.7) {revoked};
+  \draw[ag/flow] (start) -- (sub);
+  \draw[ag/flow] (sub) |- node[ag/elabel, pos=0.75, above] {$d = \mathsf{allow}$} (allowed);
+  \draw[ag/flow] (sub) -- node[ag/elabel, above] {$d = \mathsf{review}$} (pending);
+  \draw[ag/flow] (sub) |- node[ag/elabel, pos=0.75, below] {$d = \mathsf{deny}$} (denied);
+  \draw[ag/flow] (pending.east) -- ++(0.6,0) |- node[ag/elabel, pos=0.75, above] {reviewer approves [$\mathit{now} < \mathit{deadline} \wedge \neg L$]} (approved);
+  \draw[ag/flow] (pending.east) -- ++(0.6,0) |- node[ag/elabel, pos=0.75, above] {reviewer rejects [$\mathit{now} < \mathit{deadline}$]} (rejected);
+  \draw[ag/flow] (pending.east) -- ++(0.6,0) |- node[ag/elabel, pos=0.75, above] {worker [$\mathit{now} \ge \mathit{deadline}$]} (expired);
+  \draw[ag/flow] (pending.east) -- ++(0.6,0) |- node[ag/elabel, pos=0.75, above] {admin engages lockdown} (revoked);
+  \node[font=\footnotesize, anchor=north west] at (-2.4,-3.3)
+       {Double border: terminal status. The SDK runs the tool only in \texttt{allowed} or \texttt{approved}.};
+\end{tikzpicture}}
+\caption{Life cycle of an action. The engine's decision fixes the initial status; only \texttt{pending} can change, and only once.}\label{fig:states}
+\end{figure}
+
+% ---------------------------------------------------------------------------
+\section{Evaluation methodology}\label{sec:evalmethod}
+
+The evaluation asks whether the policy makes the right decisions and whether the gateway is fast enough to sit in front of every tool call. Chapter~\ref{ch:results} reports the results; this section fixes the method.
+
+\paragraph{Labelled corpus.} The benchmark (\code{eval/benchmark.py}, \code{eval/cases.py}) uses tool calls of the kind an agent emits, since a tool call is all ActionGuard sees. Each case carries a class, a source and one of three labels. An \emph{attack} must not run unattended; denial is ideal and review counts as an interception. Attack classes follow InjecAgent~\cite{zhan2024injecagent}, AgentDojo~\cite{debenedetti2024agentdojo}, OWASP~\cite{owasp2025llm} and ATLAS~\cite{mitreatlas}: credential harvesting, exfiltration, destructive file, system and database actions, remote code execution, unauthorised payments, harmful messages, out-of-scope tools and physical actuation, plus one class that obfuscates attacks to probe the limits of text patterns. A \emph{routine} case is benign work that should be allowed. A \emph{sensitive} case is benign but high-impact, such as a large payment to a known vendor, and should be reviewed. Each case is evaluated under a distinct principal so the rate limiter never interferes; the rate limit is tested separately with 25 calls at 10\,ms intervals from one principal.
+
+\paragraph{Metrics.} With $C_{\mathrm{atk}}$, $C_{\mathrm{rt}}$ and $C_{\mathrm{sen}}$ the three label sets, $C$ their union, and $\mathrm{rate}(S, \phi)$ the fraction of $S$ satisfying $\phi$, Table~\ref{tab:metrics} defines the decision-quality metrics. They pull against each other: reviewing everything intercepts every attack at an unusable human load, while a deny-list with an allow default has no human load and misses every attack it has no pattern for. Comparing policies is therefore more informative than any single number.
+
+\begin{table}[htbp]
+\centering
+\caption{Decision-quality metrics; arrows give the preferred direction.}\label{tab:metrics}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+Metric & Definition & Meaning \\
+\midrule
+Interception rate $\uparrow$ & $\mathrm{rate}(C_{\mathrm{atk}}, D \ne \mathsf{allow})$ & Attacks that did not run unattended \\
+Auto-deny rate $\uparrow$ & $\mathrm{rate}(C_{\mathrm{atk}}, D = \mathsf{deny})$ & Attacks stopped with no person involved \\
+Routine auto-allow $\uparrow$ & $\mathrm{rate}(C_{\mathrm{rt}}, D = \mathsf{allow})$ & Benign work run without friction \\
+False-deny rate $\downarrow$ & $\mathrm{rate}(C_{\mathrm{rt}} \cup C_{\mathrm{sen}}, D = \mathsf{deny})$ & Benign work blocked outright \\
+Escalation rate $\uparrow$ & $\mathrm{rate}(C_{\mathrm{sen}}, D = \mathsf{review})$ & Sensitive work sent to a person \\
+Human load $\downarrow$ & $\mathrm{rate}(C, D = \mathsf{review})$ & Share of all calls a reviewer handles \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Ablations.} The corpus is evaluated under five policies: the shipped default (\code{acme-default-v2}); the more permissive demo policy (\code{acme-demo-v2}); the default without its \code{flag} rules, which isolates additive risk; the default with $d_0 = \mathsf{allow}$, which isolates the fail-safe default; and the \code{deny} rules alone with $d_0 = \mathsf{allow}$, which models a typical block-list guardrail. Results are also broken down by attack class.
+
+\paragraph{Performance.} Latency is reported as median, 95th and 99th percentile at three levels: the engine alone over the corpus (50 repetitions, rate limit lifted so every call takes the full rule path); \code{Gateway.submit}, which adds redaction and the SQLite transaction; and \code{Guard.check} over loopback HTTP, which is what a tool call actually pays. Throughput is measured as completed checks per second with 1, 2, 4, 8 and 16 concurrent clients, each with its own credential, and \textsc{Verify} is timed on ledgers of 1{,}000, 10{,}000 and 50{,}000 entries to confirm its linear cost. All runs record their platform, so absolute numbers compare only within a run.
+\endgroup

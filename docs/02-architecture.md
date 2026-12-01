@@ -1,5 +1,7 @@
 # System Architecture and Design (HLD + LLD)
 
+> **Version 1.1 (December 2026):** the P1 hardening work (issues #1–#8) added per-principal credentials and roles, a persisted kill switch, approval deadlines enforced inside the database update, full policy validation with a policy digest, argument redaction, a conservative default policy with a separate demo policy, a hardened SDK, and packaging with CI. Behaviour that differs from this document is specified in [API spec §0](03-api-and-policy-spec.md#0-changes-in-11-hardening-issues-18) and [threat model §5](04-threat-model.md). Paths: the dashboard is now `actionguard/dashboard.html` and policies are in `actionguard/policies/`. In particular, the sections here that describe a single `ACTIONGUARD_ADMIN_TOKEN`, expiry on each request, a two-table schema and a 20-rule policy describe version 1.0; version 1.1 uses per-principal credentials, a background expiry worker with deadlines checked inside the approving update, a third `settings` table, a new `revoked` status, and a 19-rule default policy. Chapter 4 of the project report describes the 1.1 design in full.
+
 This document describes how ActionGuard is built. Every name used here (classes, functions, endpoints, columns, rule ids) is taken from the source in `actionguard/`.
 
 ---
@@ -13,7 +15,7 @@ ActionGuard follows the XACML access-control model:
 |---|---|---|
 | **PEP**: Policy Enforcement Point | `Guard` in `actionguard/sdk.py`, running inside the agent process | Intercepts each tool call, asks for a decision, runs the function body only on `allowed`/`approved` |
 | **PDP**: Policy Decision Point | `Engine` in `actionguard/engine.py` | Pure decision logic: lockdown, rate limit, rule matching, risk |
-| **PAP**: Policy Administration Point | `policies/default.json` + `POST /v1/policy/reload` | Where the policy is written and activated |
+| **PAP**: Policy Administration Point | `actionguard/policies/default.json` + `POST /v1/policy/reload` | Where the policy is written and activated |
 | **PIP / state** | `Store` in `actionguard/store.py` | Persists actions, statuses and the audit chain |
 
 Keeping the decision out of the agent process matters for two reasons. The policy, admin token, approvals and audit log are not in memory that a compromised agent controls. And one gateway can serve many agents.
@@ -49,7 +51,7 @@ flowchart LR
         LLM --> Guard --> Tools
     end
 
-    subgraph GatewayProc["Gateway process: python3 -m actionguard"]
+    subgraph GatewayProc["Gateway process: python3 -m actionguard --demo"]
         HTTP["ThreadingHTTPServer + Handler"]
         GW["Gateway"]
         ENG["Engine (PDP)"]
@@ -62,9 +64,9 @@ flowchart LR
         GW --> PUB
     end
 
-    PFile[("policies/default.json")]
+    PFile[("actionguard/policies/default.json")]
     DB[("actionguard.db<br/>actions, audit")]
-    Dash["Dashboard<br/>dashboard/index.html"]
+    Dash["Dashboard<br/>actionguard/dashboard.html"]
 
     Guard -- "POST /v1/actions<br/>GET /v1/actions/{id}" --> HTTP
     POL -.->|"Policy.load"| PFile
@@ -81,11 +83,11 @@ flowchart TB
         subgraph P1["Process: agent (Python 3.10+)"]
             A1["Agent code + actionguard.sdk"]
         end
-        subgraph P2["Process: gateway (python3 -m actionguard)"]
+        subgraph P2["Process: gateway (python3 -m actionguard --demo)"]
             S1["ThreadingHTTPServer<br/>bind 127.0.0.1:8700<br/>daemon threads per connection"]
         end
         F1[("actionguard.db (SQLite file)")]
-        F2[("policies/default.json")]
+        F2[("actionguard/policies/default.json")]
         subgraph P3["Browser"]
             B1["Dashboard<br/>/?token=..."]
         end
@@ -97,7 +99,7 @@ flowchart TB
     Env["Env var ACTIONGUARD_ADMIN_TOKEN"] -.-> P2
 ```
 
-CLI flags: `--host` (default `127.0.0.1`), `--port` (default `8700`), `--policy` (default `policies/default.json`), `--db` (default `actionguard.db` in the project root).
+CLI flags: `--host` (default `127.0.0.1`), `--port` (default `8700`), `--policy` (default `actionguard/policies/default.json`), `--db` (default `actionguard.db` in the project root).
 
 ---
 

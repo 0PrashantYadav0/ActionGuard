@@ -1,16 +1,63 @@
 # API, SDK and Policy Language Specification
 
-Applies to ActionGuard 1.0.0. The source of truth is `actionguard/server.py`, `actionguard/sdk.py`, `actionguard/engine.py` and `policies/default.json`.
+Applies to ActionGuard 1.1.0. The source of truth is `actionguard/server.py`, `actionguard/sdk.py`, `actionguard/engine.py`, `actionguard/redact.py` and `actionguard/policies/default.json`. Section 0 lists what changed from 1.0; where a later section still describes 1.0 behaviour, section 0 wins.
 
 ---
+
+## 0. Changes in 1.1 (hardening, issues #1–#8)
+
+### 0.1 Authentication and roles
+
+Every request except `GET /`, `GET /v1/health` and `POST /v1/session` needs a credential: `Authorization: Bearer <token>`, or the dashboard's session cookie. Tokens are configured per principal in a `--principals` file, stored only as SHA-256 hashes. `--demo` uses public demo tokens instead (see the user manual §2).
+
+| Endpoint | agent | reviewer | admin |
+|---|---|---|---|
+| `POST /v1/actions` | own identity only | 403 | 403 |
+| `GET /v1/actions/{id}` | own actions (others: 404) | any | any |
+| `GET /v1/actions?status=&limit=&before=&agent=` | own actions only | any | any |
+| `GET /v1/stats`, `/v1/policy`, `/v1/audit/verify`, `/v1/events` | 403 | yes | yes |
+| `POST /v1/actions/{id}/approve` \| `/reject` | 403 | yes | yes |
+| `POST /v1/lockdown`, `/v1/policy/reload`, `/v1/principals/reload` | 403 | 403 | yes |
+| `GET /v1/me` | yes | yes | yes |
+
+- The agent's identity is the principal bound to its token. A body `agent` field that names someone else returns `403`. The rate limit is keyed on this identity.
+- `decided_by` is the reviewer's principal name. A `by` field in the body is ignored.
+- `POST /v1/session {"token": "<reviewer or admin token>"}` sets an `ag_session` cookie (`HttpOnly; SameSite=Strict`, 8 hours). `POST /v1/session/logout` ends it. Reloading principals ends all sessions.
+- Cookie-authenticated `POST`s must carry `X-ActionGuard-CSRF: 1`, and an `Origin` header, if present, must match `Host`. Otherwise `403`. Bearer-token requests are not affected.
+- `401` = no or unknown credential; `403` = authenticated but not allowed.
+
+### 0.2 Statuses, deadlines and lockdown
+
+- New status `revoked`: a pending action cancelled because lockdown was engaged. Statuses are `allowed | denied | pending | approved | rejected | expired | revoked`.
+- A pending action stores an immutable `deadline` (submission time + `approval_timeout_seconds`). Approval succeeds only in a single `UPDATE` that also checks `status='pending'`, `deadline > now` and that lockdown is off, so a racing expiry, second reviewer or kill switch cannot produce a second transition. Approve/reject that fails returns `409`.
+- A background worker expires overdue actions every second; no client traffic is needed.
+- `POST /v1/lockdown` requires `{"enabled": true|false}` as a JSON boolean, otherwise `400` and no change. Lockdown is stored in the `settings` table and restored at startup. Engaging it revokes every pending action in the same transaction, with one audit event each.
+- Each action record also carries `deadline` and `policy_digest`.
+
+### 0.3 Policy validation and digest
+
+A policy is fully validated when loaded; nothing fails later during evaluation. Rules: unknown top-level or rule fields are rejected; rule `id`s are non-empty and unique; `risk` is an integer 0–100 (booleans, fractions and strings rejected); `review_threshold` and `deny_threshold` are finite numbers with `0 <= review <= deny <= 100`; `approval_timeout_seconds` and `rate_limit.window_seconds` are positive; `rate_limit.max_actions` is a positive integer; `when` values are valid regex strings; `above` values are finite numbers; `NaN`/`Infinity` in the file are rejected. Optional `redact_fields` lists extra argument names to redact.
+
+Every policy has a `digest` (SHA-256 of its canonical JSON). It is returned by `GET /v1/policy` and reload, stored on every action and in every `evaluated` audit event. Reload order: load and validate → write the `policy_reloaded` audit event (with old and new digests) → activate. If any step fails the old policy stays active and the `400` response includes `active_digest`.
+
+### 0.4 Redaction
+
+The engine evaluates the original arguments. Before anything is stored, audited, returned or streamed, arguments are redacted: values of keys that look sensitive (`password`, `secret`, `token`, `api_key`, `authorization`, `private_key`, `credential`, `cookie`, `session`) or are listed in `redact_fields` become `[REDACTED]`; inside strings, private-key blocks, AWS keys, `sk-` keys, GitHub tokens, bearer tokens, `password=`-style assignments and card numbers become `[REDACTED:<kind>]`. Named fields are guaranteed; free-text patterns are best effort. Databases written by 1.0 are not rewritten (that would break the hash chain); delete them or keep them access-controlled. Redacted arguments are a record, never an execution payload: the SDK executes its own private copy of the checked arguments.
+
+### 0.5 Default and demo policy
+
+The default policy (`acme-default-v2`) no longer allows: test runners and shell or Git commands with free arguments; any SQL `SELECT`; HTTP methods other than GET/HEAD or paths outside fixed read-only prefixes; payments to accounts that are not `ACME-VENDOR-nnnn`, zero amounts, or amounts with more than two decimals. These now go to review. `DROP`/`TRUNCATE` with comments between the keywords are denied. The permissive conveniences used by the scripted demo (single-statement SELECTs, test runners with flags only) live in `demo.json` (`acme-demo-v2`), which is used only with `--demo`.
+
+### 0.6 SDK
+
+`Guard(agent, url, token=None, poll_seconds=1.0, max_wait=300.0, on_pending=None)`; `token` defaults to env `ACTIONGUARD_TOKEN`. Responses are validated (object, integer `id`, known `status`, matching `tool`, `agent` and, while polling, `id`); anything else raises `Blocked` with status `invalid-response` and does not echo the response. Waiting stops after `max_wait` (`approval-timeout`) or `guard.cancel()` (`cancelled`). `@protect` takes a JSON snapshot of the bound arguments, checks it, and calls the function with a fresh copy of that snapshot, supporting positional-only, keyword-only, `*args` and `**kwargs`. Async and generator functions are rejected with `TypeError`.
 
 ## 1. Conventions
 
 - Base URL: `http://127.0.0.1:8700` (change with `--host` / `--port`).
 - Request and response bodies are JSON (`Content-Type: application/json`), except `GET /` (HTML) and `GET /v1/events` (`text/event-stream`).
 - Errors are returned as `{"error": "<message>"}`.
-- **Admin auth:** header `Authorization: Bearer <token>`, where the token is `ACTIONGUARD_ADMIN_TOKEN` (default `demo-admin-token`; an empty value also falls back to the default). It is compared with `hmac.compare_digest`, and an empty configured token never authenticates.
-- **Lazy expiry:** every `GET` request, and every approve or reject, first runs `Gateway.expire()`, which marks `pending` actions older than `approval_timeout_seconds` as `expired`.
+- **Auth:** see §0.1.
 - POST bodies are parsed before routing. An absent body is treated as `{}`. A body larger than 1,000,000 bytes, invalid JSON, or a non-object body gives `400`.
 
 ### 1.1 The action record
@@ -192,7 +239,7 @@ Returns the active policy JSON exactly as loaded (`Policy.raw`).
 See §3.
 
 ### 2.12 `GET /`
-Serves `dashboard/index.html`. Open it as `/?token=<admin token>` so the page can send the admin header.
+Serves `actionguard/dashboard.html`. Open it as `/?token=<admin token>` so the page can send the admin header.
 
 ---
 
@@ -294,7 +341,7 @@ So the protected function never runs when no decision can be obtained.
 
 ## 5. Policy language specification
 
-A policy is one JSON object, loaded by `Policy.load(path)` (default `policies/default.json`).
+A policy is one JSON object, loaded by `Policy.load(path)` (default `actionguard/policies/default.json`).
 
 ### 5.1 Top-level fields
 
@@ -369,7 +416,7 @@ Thresholds can only make a decision stricter, never more permissive.
 
 Example 2 shows escalation: a rule allowed the read, but the accumulated risk turned it into a human review. Example 4 shows accumulation: no rule denies, yet two independent weak signals together reach the deny threshold.
 
-### 5.7 The default policy (`policies/default.json`, name `acme-default-v1`): all 20 rules
+### 5.7 The default policy (`actionguard/policies/default.json`, name `acme-default-v1`): all 20 rules
 
 Global settings: `default_decision: review`, `review_threshold: 50`, `deny_threshold: 90`, `approval_timeout_seconds: 120`, `rate_limit: 20 actions / 10 s`.
 

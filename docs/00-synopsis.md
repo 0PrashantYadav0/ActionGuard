@@ -51,12 +51,12 @@ Existing guardrails mostly inspect prompts and completions. They do not sit on t
 
 ### In scope
 
-- A single-host gateway (`python3 -m actionguard`) with HTTP API on `127.0.0.1:8700`.
+- A single-host gateway (`python3 -m actionguard --demo`) with HTTP API on `127.0.0.1:8700`.
 - Policy engine: lockdown, rate limit, rule matching, strictest-effect resolution, risk thresholds.
 - SQLite persistence: `actions` table (mutable state) and `audit` table (append-only hash chain).
 - Python SDK (`Guard`, `@guard.protect()`, `Guard.check()`, `Blocked`).
 - Single-file web dashboard with live updates.
-- Example policy (`policies/default.json`, 20 rules) covering shell, SQL, HTTP, email, file and payment tools.
+- Example policy (`actionguard/policies/default.json`, 20 rules) covering shell, SQL, HTTP, email, file and payment tools.
 - Six simulated demo scenarios and an optional real-LLM demo (`demo/claude_agent.py`).
 - Unit and integration tests (`tests/test_actionguard.py`).
 
