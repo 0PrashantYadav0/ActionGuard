@@ -21,6 +21,8 @@ jobs:
         run: pip install "ruff>=0.6" && ruff check .
       - name: Unit and integration tests (core has no dependencies)
         run: python -m unittest discover -s tests -v
+      - name: Benchmark smoke run
+        run: python eval/benchmark.py --quick > /dev/null
       - name: Build wheel and sdist
         run: pip install "build>=1.2" && python -m build
       - name: Install the wheel in a clean venv and run the gateway outside the checkout
