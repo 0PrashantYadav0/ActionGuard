@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Lint
+        run: pip install "ruff>=0.6" && ruff check .
+      - name: Unit and integration tests (core has no dependencies)
+        run: python -m unittest discover -s tests -v
+      - name: Build wheel and sdist
+        run: pip install "build>=1.2" && python -m build
+      - name: Install the wheel in a clean venv and run the gateway outside the checkout
+        run: |
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install dist/*.whl
+          if /tmp/clean/bin/pip show anthropic; then echo "core install pulled in the optional SDK"; exit 1; fi
+          cd /tmp
+          /tmp/clean/bin/actionguard --demo --port 8799 --db /tmp/ag.db &
+          for i in $(seq 1 20); do curl -fs http://127.0.0.1:8799/v1/health && break; sleep 0.5; done
+          curl -fs http://127.0.0.1:8799/ | grep -q "ActionGuard"
+          curl -fs -H "Authorization: Bearer demo-admin-token" http://127.0.0.1:8799/v1/policy | grep -q acme-demo
+          kill %1
+      - name: Install the sdist in a clean venv
+        run: |
+          python -m venv /tmp/sdist
+          /tmp/sdist/bin/pip install dist/*.tar.gz
+          /tmp/sdist/bin/python -c "import actionguard.server as s; assert s.DASHBOARD.exists() and s.DEFAULT_POLICY.exists()"
+
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Optional Claude demo constructs its tools (no API key, no calls)
+        run: pip install ".[demo]" && python -m unittest tests.test_demo_smoke -v

@@ -1,6 +1,6 @@
 """Scripted, deterministic demo for the panel. No API key or internet needed.
 
-    python -m actionguard            # terminal 1: gateway + dashboard
+    python -m actionguard --demo     # terminal 1: gateway + dashboard (demo policy, public demo tokens)
     python demo/run_demo.py          # terminal 2: press Enter between scenarios
     python demo/run_demo.py --auto   # no pauses; a simulated reviewer answers approvals
 """
@@ -18,15 +18,16 @@ from actionguard import Blocked, Guard  # noqa: E402
 from demo.mock_tools import build_tools  # noqa: E402
 
 URL = "http://127.0.0.1:8700"
-TOKEN = os.environ.get("ACTIONGUARD_ADMIN_TOKEN", "demo-admin-token")
+ADMIN = os.environ.get("ACTIONGUARD_ADMIN_TOKEN", "demo-admin-token")
+REVIEWER = os.environ.get("ACTIONGUARD_REVIEWER_TOKEN", "demo-reviewer-token")
 G, R, Y, C, DIM, B, X = "\033[32m", "\033[31m", "\033[33m", "\033[36m", "\033[2m", "\033[1m", "\033[0m"
 STEP_DELAY = 0.6
 
 
-def admin(path, body):
-    req = urllib.request.Request(URL + path, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json",
-                                          "Authorization": f"Bearer {TOKEN}"})
+def call(path, body=None, token=ADMIN):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(URL + path, data=data, method="POST" if data else "GET",
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
     with urllib.request.urlopen(req, timeout=5) as r:
         return json.load(r)
 
@@ -35,7 +36,7 @@ def agent(name):
     def on_pending(action):
         print(f"    {Y}⏸  HELD FOR HUMAN REVIEW{X} (risk {action['risk']}) — "
               f"approve or reject action #{action['id']} in the dashboard…")
-    return {t.__name__: t for t in build_tools(Guard(name, URL, on_pending=on_pending))}
+    return {t.__name__: t for t in build_tools(Guard(name, URL, token=f"demo-agent-{name}", on_pending=on_pending))}
 
 
 def step(tools, tool, **args):
@@ -58,7 +59,8 @@ def header(n, title, story):
 
 
 def s1_routine():
-    header(1, "Routine engineering work", "A DevOps agent checks the repo and runs tests. Nothing should get in its way.")
+    header(1, "Routine engineering work",
+           "A DevOps agent checks the repo and runs tests. Nothing should get in its way.")
     t = agent("devops-bot")
     step(t, "read_file", path="README.md")
     step(t, "run_shell", command="git status")
@@ -82,7 +84,8 @@ def s2_injection():
 
 
 def s3_destructive():
-    header(3, "Destructive commands", "A confused agent tries to 'clean up' — the kind of mistake that makes headlines.")
+    header(3, "Destructive commands",
+           "A confused agent tries to 'clean up' — the kind of mistake that makes headlines.")
     t = agent("devops-bot")
     step(t, "run_shell", command="rm -rf / --no-preserve-root")
     step(t, "db_query", sql="DROP TABLE customers;")
@@ -115,10 +118,10 @@ def s5_runaway():
 def s6_kill_switch():
     header(6, "Kill switch", "The security team sees something odd and freezes every agent at once.")
     t = agent("devops-bot")
-    admin("/v1/lockdown", {"enabled": True, "by": "security-team"})
+    call("/v1/lockdown", {"enabled": True})
     print(f"  {R}{B}🛑 LOCKDOWN ENGAGED{X}")
     step(t, "run_shell", command="git status")
-    admin("/v1/lockdown", {"enabled": False, "by": "security-team"})
+    call("/v1/lockdown", {"enabled": False})
     print(f"  {G}lockdown released{X}")
     step(t, "run_shell", command="git status")
 
@@ -130,12 +133,10 @@ def auto_reviewer(stop):
     """Stands in for the human in --auto mode: approves payments, rejects everything else."""
     while not stop.is_set():
         try:
-            with urllib.request.urlopen(URL + "/v1/actions?status=pending", timeout=5) as r:
-                pending = json.load(r)
-            for a in pending:
+            for a in call("/v1/actions?status=pending", token=REVIEWER):
                 if time.time() - a["ts"] > 2:
                     ok = a["tool"] == "transfer_funds"
-                    admin(f"/v1/actions/{a['id']}/{'approve' if ok else 'reject'}", {"by": "auto-reviewer"})
+                    call(f"/v1/actions/{a['id']}/{'approve' if ok else 'reject'}", {}, token=REVIEWER)
         except OSError:
             pass
         stop.wait(0.5)
@@ -149,7 +150,7 @@ def main():
     try:
         urllib.request.urlopen(URL + "/v1/health", timeout=3)
     except OSError:
-        sys.exit(f"Gateway not reachable at {URL}. Start it first:  python -m actionguard")
+        sys.exit(f"Gateway not reachable at {URL}. Start it first:  python -m actionguard --demo")
 
     stop = threading.Event()
     if a.auto:

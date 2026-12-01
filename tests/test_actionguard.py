@@ -11,9 +11,14 @@ from pathlib import Path
 
 from actionguard import Blocked, Guard
 from actionguard.engine import Engine, Policy, PolicyError
-from actionguard.server import Gateway, serve
+from actionguard.server import DEFAULT_POLICY as POLICY
+from actionguard.server import Gateway, Principals, serve, token_hash
 
-POLICY = Path(__file__).resolve().parent.parent / "policies" / "default.json"
+
+def principals():
+    return Principals([{"name": n, "role": r, "token_sha256": token_hash(f"tok-{n}")} for n, r in
+                       [("admin", "admin"), ("alice", "reviewer"), ("sdk-test", "agent"), ("approval-test", "agent"),
+                        ("audit-test", "agent"), ("x", "agent"), ("a", "agent")]])
 
 
 class EngineTests(unittest.TestCase):
@@ -29,11 +34,10 @@ class EngineTests(unittest.TestCase):
     def test_routine_actions_allowed(self):
         for tool, args in [("read_file", {"path": "README.md"}),
                            ("run_shell", {"command": "git status"}),
-                           ("run_shell", {"command": "pytest -q"}),
-                           ("db_query", {"sql": "SELECT 1"}),
+                           ("run_shell", {"command": "git log --oneline -n 5"}),
                            ("http_request", {"method": "GET", "url": "https://pypi.org/simple/"}),
                            ("send_email", {"to": "cfo@acme.com", "subject": "x", "body": "y"}),
-                           ("transfer_funds", {"amount": 250, "to_account": "ACME-VENDOR-1"})]:
+                           ("transfer_funds", {"amount": 250, "to_account": "ACME-VENDOR-0001"})]:
             with self.subTest(tool=tool, args=args):
                 self.assertEqual(self.decide(tool, **args)["decision"], "allow")
 
@@ -114,7 +118,7 @@ class GatewayTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.db = str(Path(cls.tmp.name) / "t.db")
-        cls.gw = Gateway(str(POLICY), cls.db, "secret")
+        cls.gw = Gateway(str(POLICY), cls.db, principals())
         cls.httpd = serve(cls.gw, port=0)
         cls.url = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
@@ -122,9 +126,11 @@ class GatewayTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.gw.close()
         cls.tmp.cleanup()
 
-    def post(self, path, body, token=None):
+    def post(self, path, body, token="tok-a"):
         h = {"Content-Type": "application/json"}
         if token:
             h["Authorization"] = f"Bearer {token}"
@@ -133,7 +139,7 @@ class GatewayTests(unittest.TestCase):
             return json.load(r)
 
     def test_sdk_allows_and_blocks(self):
-        g = Guard("sdk-test", self.url)
+        g = Guard("sdk-test", self.url, token="tok-sdk-test")
         ran = []
 
         @g.protect()
@@ -146,7 +152,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(ran, ["git status"])  # the dangerous body never executed
 
     def test_human_approval_flow(self):
-        g = Guard("approval-test", self.url, poll_seconds=0.1)
+        g = Guard("approval-test", self.url, token="tok-approval-test", poll_seconds=0.1)
         result = {}
 
         def agent():
@@ -160,29 +166,30 @@ class GatewayTests(unittest.TestCase):
         time.sleep(0.3)
         pending = [a for a in self.gw.store.list(status="pending") if a["agent"] == "approval-test"]
         self.assertEqual(len(pending), 1)
-        # an agent (no admin token) cannot approve itself
+        # an agent cannot approve itself
         with self.assertRaises(urllib.error.HTTPError) as cm:
-            self.post(f"/v1/actions/{pending[0]['id']}/approve", {})
-        self.assertEqual(cm.exception.code, 401)
+            self.post(f"/v1/actions/{pending[0]['id']}/approve", {}, token="tok-approval-test")
+        self.assertEqual(cm.exception.code, 403)
         cm.exception.close()
-        self.post(f"/v1/actions/{pending[0]['id']}/approve", {"by": "alice"}, token="secret")
+        # the reviewer's name comes from their credential, not from the request body
+        self.post(f"/v1/actions/{pending[0]['id']}/approve", {"by": "mallory"}, token="tok-alice")
         t.join(5)
         self.assertEqual(result["action"]["status"], "approved")
         self.assertEqual(result["action"]["decided_by"], "alice")
 
     def test_fail_closed_when_gateway_down(self):
         with self.assertRaises(Blocked):
-            Guard("x", "http://127.0.0.1:9").check("run_shell", command="ls")
+            Guard("x", "http://127.0.0.1:9", token="tok-x").check("run_shell", command="ls")
 
     def test_input_validation(self):
-        for body in [{"agent": "a b c!", "tool": "x"}, {"agent": "a", "tool": "x", "args": [1]}, {"tool": "x"}]:
+        for body in [{"tool": "a b c!"}, {"agent": "a", "tool": "x", "args": [1]}, {"agent": "a"}]:
             with self.subTest(body=body), self.assertRaises(urllib.error.HTTPError) as cm:
                 self.post("/v1/actions", body)
             self.assertEqual(cm.exception.code, 400)
             cm.exception.close()
 
     def test_audit_chain_detects_tampering(self):
-        Guard("audit-test", self.url).check("read_file", path="README.md")
+        Guard("audit-test", self.url, token="tok-audit-test").check("read_file", path="README.md")
         self.assertTrue(self.gw.store.verify_chain()["ok"])
         con = sqlite3.connect(self.db)
         con.execute("UPDATE audit SET data = replace(data, 'README', 'HACKED') WHERE seq = "
@@ -193,6 +200,7 @@ class GatewayTests(unittest.TestCase):
         # restore so other tests stay independent of order
         con.execute("UPDATE audit SET data = replace(data, 'HACKED', 'README')")
         con.commit()
+        con.close()
 
 
 if __name__ == "__main__":

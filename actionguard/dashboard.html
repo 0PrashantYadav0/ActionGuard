@@ -58,7 +58,7 @@
   .pill { font: 600 11px var(--mono); padding: 3px 8px; border-radius: 6px; text-transform: uppercase; white-space: nowrap; }
   .s-allowed, .s-approved { background: rgba(46,204,113,.15); color: var(--allow); }
   .s-pending { background: rgba(245,176,65,.15); color: var(--review); }
-  .s-denied, .s-rejected, .s-expired { background: rgba(255,77,94,.15); color: var(--deny); }
+  .s-denied, .s-rejected, .s-expired, .s-revoked { background: rgba(255,77,94,.15); color: var(--deny); }
   .risk { display: flex; align-items: center; gap: 8px; }
   .bar { width: 60px; height: 6px; background: #223; border-radius: 3px; overflow: hidden; }
   .bar i { display: block; height: 100%; }
@@ -81,9 +81,23 @@
   .rule .e { width: 54px; flex: none; font: 600 10.5px var(--mono); text-transform: uppercase; padding-top: 2px; }
   .e-allow { color: var(--allow); } .e-review { color: var(--review); } .e-deny { color: var(--deny); } .e-flag { color: var(--accent); }
   @media (max-width: 1100px) { main { grid-template-columns: 1fr; } .stats { grid-template-columns: repeat(2, 1fr); } }
+  #login { position: fixed; inset: 0; background: var(--bg); display: none; place-items: center; z-index: 10; }
+  #login.on { display: grid; }
+  #login form { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 28px; width: min(380px, 92vw); }
+  #login input { width: 100%; margin: 12px 0; padding: 10px; border-radius: 8px; border: 1px solid var(--line);
+                 background: var(--panel2); color: var(--text); font: inherit; }
+  #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--deny); color: #fff;
+           padding: 10px 16px; border-radius: 8px; display: none; z-index: 11; }
 </style>
 </head>
 <body>
+<div id="login"><form id="loginForm">
+  <b>ActionGuard console</b><div style="color:var(--muted);margin-top:4px">Sign in with a reviewer or admin token.</div>
+  <label for="tok" style="display:block;margin-top:12px">Token</label>
+  <input id="tok" type="password" autocomplete="current-password" required>
+  <button type="submit">Sign in</button> <span id="loginErr" style="color:var(--deny)"></span>
+</form></div>
+<div id="toast" role="alert"></div>
 <div class="banner" id="banner" role="alert">🛑 LOCKDOWN ACTIVE — every agent action is being denied</div>
 <header>
   <div class="brand">
@@ -93,6 +107,8 @@
   <div class="spacer"></div>
   <span class="chip" id="policy">policy: …</span>
   <span class="chip"><span class="dot" id="live"></span><span id="liveText">connecting</span></span>
+  <span class="chip" id="me"></span>
+  <button id="logout">Log out</button>
   <button class="kill" id="kill" aria-pressed="false">Kill switch</button>
 </header>
 
@@ -139,17 +155,32 @@
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const token = new URLSearchParams(location.search).get("token") || "";
 const actions = new Map();
 let lockdown = false;
 
+function toast(msg) { $("toast").textContent = msg; $("toast").style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => $("toast").style.display = "none", 5000); }
+
+// Auth rides on an HttpOnly session cookie; the custom header is the CSRF check for writes.
 async function api(path, body) {
-  const opts = body ? { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
-                        body: JSON.stringify({ by: "dashboard", ...body }) } : {};
+  const opts = body ? { method: "POST", body: JSON.stringify(body),
+                        headers: { "Content-Type": "application/json", "X-ActionGuard-CSRF": "1" } } : {};
   const r = await fetch(path, opts);
-  if (r.status === 401) alert("Admin token missing or wrong. Open the URL printed by the gateway (it ends with ?token=…).");
-  return r.json();
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401) { showLogin(); throw new Error("not signed in"); }
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
 }
+
+function showLogin() { $("login").classList.add("on"); $("tok").focus(); }
+$("loginForm").onsubmit = async e => {
+  e.preventDefault();
+  const r = await fetch("/v1/session", { method: "POST", headers: { "Content-Type": "application/json" },
+                                         body: JSON.stringify({ token: $("tok").value }) });
+  if (!r.ok) { $("loginErr").textContent = "Invalid token"; return; }
+  $("tok").value = ""; $("login").classList.remove("on"); start();
+};
+$("logout").onclick = async () => { await api("/v1/session/logout", {}).catch(() => {}); location.reload(); };
 
 function riskColor(r) { return r >= 90 ? "var(--deny)" : r >= 50 ? "var(--review)" : "var(--allow)"; }
 function argText(a) { return Object.entries(a.args).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join("  "); }
@@ -170,6 +201,8 @@ function detailHtml(a) {
 }
 
 function upsert(a, isNew) {
+  const old = actions.get(a.id);
+  if (old && old.status !== "pending" && a.status === "pending") return;  // a stale copy never reverts a decision
   actions.set(a.id, a);
   let tr = document.querySelector(`tr[data-id="${a.id}"]`);
   if (!tr) {
@@ -211,7 +244,8 @@ $("pending").onclick = async e => {
   const b = e.target.closest("button[data-act]");
   if (!b) return;
   b.disabled = true;
-  await api(`/v1/actions/${b.dataset.id}/${b.dataset.act}`, {});
+  try { await api(`/v1/actions/${b.dataset.id}/${b.dataset.act}`, {}); }
+  catch (err) { b.disabled = false; toast(`Could not ${b.dataset.act} #${b.dataset.id}: ${err.message}`); }
 };
 
 async function refreshStats() {
@@ -219,7 +253,7 @@ async function refreshStats() {
   $("st-total").textContent = s.total;
   $("st-allowed").textContent = s.allowed + s.approved;
   $("st-pending").textContent = s.pending;
-  $("st-denied").textContent = s.denied + s.rejected + s.expired;
+  $("st-denied").textContent = s.denied + s.rejected + s.expired + s.revoked;
   $("st-agents").textContent = s.agents;
   setLockdown(s.lockdown);
 }
@@ -231,10 +265,11 @@ function setLockdown(on) {
   $("kill").textContent = on ? "Release lockdown" : "Kill switch";
   $("banner").classList.toggle("on", on);
 }
-$("kill").onclick = () => api("/v1/lockdown", { enabled: !lockdown });
+$("kill").onclick = () => api("/v1/lockdown", { enabled: !lockdown }).catch(err => toast(err.message));
 
 $("verify").onclick = async () => {
-  const v = await api("/v1/audit/verify");
+  const v = await api("/v1/audit/verify").catch(err => (toast(err.message), null));
+  if (!v) return;
   $("verdict").innerHTML = v.ok
     ? `<span style="color:var(--allow)">✔ Chain intact</span> — ${v.checked} entries<br><span style="color:var(--muted)">head ${esc(v.head.slice(0, 24))}…</span>`
     : `<span style="color:var(--deny)">✖ TAMPERING DETECTED</span> at entry #${v.broken_at}<br><span style="color:var(--muted)">${v.checked} entries verified before the break</span>`;
@@ -242,31 +277,38 @@ $("verify").onclick = async () => {
 
 async function loadPolicy() {
   const p = await api("/v1/policy");
-  $("policy").textContent = "policy: " + p.name;
+  $("policy").textContent = "policy: " + p.name + " · " + p.digest.slice(0, 8);
   $("rcount").textContent = p.rules.length + " rules";
   $("rules").innerHTML = p.rules.map(r => `<div class="rule"><span class="e e-${esc(r.effect)}">${esc(r.effect)}</span>
     <span><span class="mono">${esc(r.id)}</span><br><span style="color:var(--muted)">${esc(r.description || "")}</span></span></div>`).join("");
 }
 
+async function loadSnapshot() {
+  const [list, pending] = await Promise.all([api("/v1/actions"), api("/v1/actions?status=pending&limit=1000")]);
+  [...list, ...pending].sort((a, b) => a.id - b.id).forEach(a => upsert(a, false));
+  renderPending();
+  await Promise.all([refreshStats(), loadPolicy()]);
+}
+
+// Subscribe first, then load the snapshot, and reload it after every reconnect, so nothing created
+// during loading or a disconnect is missed. upsert() is idempotent, so duplicates are harmless.
 function connect() {
   const es = new EventSource("/v1/events");
-  es.onopen = () => { $("live").classList.add("live"); $("liveText").textContent = "live"; };
+  es.onopen = () => { $("live").classList.add("live"); $("liveText").textContent = "live"; loadSnapshot().catch(() => {}); };
   es.onerror = () => { $("live").classList.remove("live"); $("liveText").textContent = "reconnecting"; };
   es.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.type === "action") { upsert(m.data, !actions.has(m.data.id)); renderPending(); refreshStats(); }
+    if (m.type === "action") { upsert(m.data, !actions.has(m.data.id)); renderPending(); refreshStats().catch(() => {}); }
     if (m.type === "lockdown") setLockdown(m.data.enabled);
     if (m.type === "policy") loadPolicy();
   };
 }
 
-(async () => {
-  const list = await api("/v1/actions");
-  list.reverse().forEach(a => upsert(a, false));
-  renderPending();
-  await Promise.all([refreshStats(), loadPolicy()]);
+async function start() {
+  try { const me = await api("/v1/me"); $("me").textContent = `${me.name} (${me.role})`; } catch { return; }
   connect();
-})();
+}
+start();
 </script>
 </body>
 </html>
