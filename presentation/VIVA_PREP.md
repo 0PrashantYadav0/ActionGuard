@@ -59,7 +59,7 @@ python3 -m actionguard --demo    # terminal 1
 
 - Browser: `http://127.0.0.1:8700/`, sign in with `demo-admin-token`. The dot next to "live" turns green.
 - Terminal 2: font size ≥ 18 pt, `clear`.
-- Keep a screen recording of `python3 demo/run_demo.py --auto` plus the tamper step as a fallback.
+- Fallback recording: `presentation/ActionGuard_Demo_Backup.mp4` (74 s): dashboard plus the agent terminal, all six scenarios, then verify → tamper → "TAMPERING DETECTED at entry #6". Copy it to the laptop's desktop too.
 - Do one full dry run, then stop the gateway, `rm actionguard.db`, start it again and sign in again (a restart clears sessions).
 
 ### During the demo
@@ -82,7 +82,7 @@ python3 -m actionguard --demo    # terminal 1
 | Sign-in form reappears | Gateway restarted; sign in again with `demo-admin-token` |
 | A held action turned `expired` | "That's fail-closed in action." Rerun `--scenario 4` |
 | Gateway refuses to start: "No credentials configured" | You forgot `--demo` |
-| Anything else | `Ctrl+C`, run `python3 demo/run_demo.py --auto`, or play the recording |
+| Anything else | `Ctrl+C`, run `python3 demo/run_demo.py --auto`, or play `presentation/ActionGuard_Demo_Backup.mp4` |
 
 ## 5. Likely viva questions and answers
 
@@ -136,4 +136,5 @@ python3 -m actionguard --demo    # terminal 1
 - [ ] If the department sends an official LaTeX template, move `report/chapters/*.tex`, `references.bib` and `figures/` into it
 - [ ] Rebuild: `cd report && tectonic main.tex`; `cd presentation && node build_deck.js`
 - [ ] Print, sign the certificate and declaration, scan, and submit via the Google Form from the department's email
-- [ ] Merge PR #20 after a final look
+- [x] Merge PR #20 (merged 2026-12-01 as `7a36e4a`)
+- [x] Backup demo recording: `presentation/ActionGuard_Demo_Backup.mp4`

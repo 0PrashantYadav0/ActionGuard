@@ -124,7 +124,7 @@ Then click **Verify audit chain**. On a fresh database this reports `TAMPERING D
 - [ ] Terminal 2: font size ≥ 18 pt, `cd` to the project root, `clear`
 - [ ] Arrange windows: browser on the left (≈ 60%), terminal 2 on the right
 - [ ] Have `docs/images/dashboard.png` and `dashboard-detail.png` open in a background tab
-- [ ] Have a **pre-recorded screen capture** of `python3 demo/run_demo.py --auto` plus the tamper step ready
+- [ ] Have the **pre-recorded screen capture** ready: `presentation/ActionGuard_Demo_Backup.mp4` (74 s, all six scenarios, then verify → tamper → verify)
 - [ ] Do a full dry run, then stop the gateway, `rm actionguard.db`, start it again, and reload the browser
 
 ### 5.2 Script
@@ -152,7 +152,7 @@ Then click **Verify audit chain**. On a fresh database this reports `TAMPERING D
 | The sign-in form appears again | The gateway was restarted, so sessions were cleared. Sign in with `demo-admin-token` |
 | Interactive run goes wrong midway | `Ctrl+C`, then `python3 demo/run_demo.py --auto` (no clicks needed; the auto-reviewer approves payments and rejects the rest) |
 | Tamper reports a different entry number | The DB was not fresh. Say "the first denied entry". The point is that the break is detected |
-| Laptop or projector failure | Play the pre-recorded `--auto` run, then show `docs/images/dashboard.png` and `dashboard-detail.png` |
+| Laptop or projector failure | Play `presentation/ActionGuard_Demo_Backup.mp4`, then show `docs/images/dashboard.png` and `dashboard-detail.png` |
 | Panel asks for a real LLM | `python3 demo/claude_agent.py` (needs `anthropic` and an API key; non-deterministic, so present it as an encore) |
 
 ---
