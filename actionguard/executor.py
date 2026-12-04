@@ -65,7 +65,8 @@ class PaymentService:
         self.timeout = timeout
 
     def _request(self, method, path, body=None, key=None):
-        """(status, json body). Connection failures before sending raise ExecutionFailed."""
+        """(status, body): body is None unless it is finite JSON. Connection failures before sending
+        raise ExecutionFailed; anything going wrong after that raises ExecutionUncertain."""
         cls = http.client.HTTPSConnection if self.url.scheme == "https" else http.client.HTTPConnection
         conn = cls(self.url.hostname, self.url.port, timeout=self.timeout)
         try:
@@ -80,11 +81,17 @@ class PaymentService:
                 conn.request(method, self.url.path.rstrip("/") + path,
                              json.dumps(body).encode() if body is not None else None, headers)
                 r = conn.getresponse()
-                return r.status, json.loads(r.read() or b"null")
-            except (OSError, http.client.HTTPException, ValueError) as e:
+                raw = r.read()
+            except (OSError, http.client.HTTPException) as e:
                 raise ExecutionUncertain(f"no usable answer from payment service: {type(e).__name__}") from None
         finally:
             conn.close()
+        try:
+            parsed = json.loads(raw)
+            canonical(parsed)  # NaN, Infinity or 1e999 could never be digested or stored
+        except (ValueError, RecursionError):
+            parsed = None
+        return r.status, parsed
 
     def run(self, args, idempotency_key):
         status, body = self._request("POST", "/payments", args, idempotency_key)

@@ -8,3 +8,4 @@ dist/
 *.egg-info/
 .claude/worktrees/
 *.payloads
+*.payloads-journal

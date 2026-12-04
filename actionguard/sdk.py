@@ -63,6 +63,16 @@ def _fail_closed(tool):
         raise _local_block(tool, "invalid-response", "gateway returned an invalid response") from e
 
 
+def _lost(e):
+    """True when a request may have reached the gateway but its answer was lost (network or 5xx)."""
+    if not isinstance(e, urllib.error.HTTPError):
+        return True
+    if e.code < 500:
+        return False
+    e.close()  # the 5xx body is dropped
+    return True
+
+
 def _freeze(args, tool):
     """A private JSON copy of the arguments: what is checked is exactly what runs."""
     try:
@@ -143,26 +153,42 @@ class Guard:
         action_id = self._check(tool, args)["id"]
         key = uuid.uuid4().hex  # one key per call: a retry can never cause a second dispatch
         path, body = f"/v1/actions/{action_id}/execute", {"idempotency_key": key, "args_digest": digest(args)}
+        check = f"check GET /v1/actions/{action_id}/execution"
         deadline = time.monotonic() + self.max_wait
-        with _fail_closed(tool):
-            for attempt in (1, 2):  # a retry reuses the key: the gateway dispatches at most once
-                try:
-                    ex = self._call("POST", path, body)
-                    break
-                except urllib.error.HTTPError:
-                    raise
-                except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-                    if attempt == 2:
-                        raise _local_block(tool, "execution-uncertain", (
-                            f"gateway may have executed action {action_id}; check "
-                            f"GET /v1/actions/{action_id}/execution")) from e
-            ex = self._valid_execution(ex, tool, action_id, key)
-            while ex["state"] == "running":
-                if time.monotonic() >= deadline:
-                    raise _local_block(tool, "execution-timeout", f"execution not finished within {self.max_wait}s")
-                time.sleep(self.poll_seconds)
-                ex = self._valid_execution(self._call("GET", f"/v1/actions/{action_id}/execution"),
-                                           tool, action_id, key)
+        cancelled = threading.Event()
+        with self._waits_lock:
+            self._waits.add(cancelled)
+        try:
+            with _fail_closed(tool):
+                for attempt in (1, 2):  # a retry reuses the key: the gateway dispatches at most once
+                    try:
+                        ex = self._call("POST", path, body)
+                        break
+                    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                        if not _lost(e):
+                            raise
+                        if attempt == 2:
+                            raise _local_block(tool, "execution-uncertain",
+                                               f"gateway may have executed action {action_id}; {check}") from e
+                ex = self._valid_execution(ex, tool, action_id, key)
+                while ex["state"] == "running":
+                    if time.monotonic() >= deadline:
+                        raise _local_block(tool, "execution-timeout",
+                                           f"execution not finished within {self.max_wait}s; {check}")
+                    if cancelled.wait(self.poll_seconds):
+                        raise _local_block(tool, "cancelled",
+                                           f"wait cancelled; action {action_id} may still execute; {check}")
+                    try:
+                        ex = self._call("GET", f"/v1/actions/{action_id}/execution")
+                    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                        if not _lost(e):
+                            raise
+                        raise _local_block(tool, "execution-uncertain",
+                                           f"lost the gateway while action {action_id} was running; {check}") from e
+                    ex = self._valid_execution(ex, tool, action_id, key)
+        finally:
+            with self._waits_lock:
+                self._waits.discard(cancelled)
         if ex["state"] == "succeeded":
             return ex["result"]
         raise _local_block(tool, f"execution-{ex['state']}", str(ex.get("error") or "")[:200])

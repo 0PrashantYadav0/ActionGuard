@@ -102,8 +102,9 @@ transition also publishes an `action` event on `/v1/events`.
 then `POST`s `/execute` with a fresh `uuid4().hex` key and the local `args_digest`. A network error on that
 `POST` is retried once with the same key. While `running` it polls `/execution` every `poll_seconds` up to
 `max_wait`. Returns `result` on `succeeded`; otherwise raises `Blocked` with status `execution-failed`,
-`execution-uncertain` or `execution-timeout`. If the retry also fails at the network level the status is
-`execution-uncertain` (the gateway may have run it; check `GET /v1/actions/{id}/execution`).
+`execution-uncertain` or `execution-timeout`. A network error or 5xx on the `POST` (after the one same-key
+retry) or while polling a `running` execution also gives `execution-uncertain` (the gateway may have run it;
+check `GET /v1/actions/{id}/execution`). `guard.cancel()` stops the poll with status `cancelled`.
 
 ## 1. Conventions
 

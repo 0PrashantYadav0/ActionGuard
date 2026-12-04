@@ -159,6 +159,7 @@ class Gateway:
         self.publish("action", self.store.get(action_id))
         try:
             result = spec.run(args, key)
+            canonical(result)  # a result that cannot be digested and stored cannot be vouched for
         except ExecutionFailed as e:
             return self._finish(action_id, "running", "failed", error=e)
         except Exception as e:  # timeout, 5xx, adapter bug: it may have happened downstream
@@ -195,14 +196,19 @@ class Gateway:
                 continue
             try:
                 record = self.registry[tool].lookup(key)
-            except Exception:  # service still unsure or down: stays uncertain for an admin
+                if record is not None:
+                    canonical(record)
+            except Exception:  # service still unsure, down or answering nonsense: stays uncertain
                 continue
-            if record is None:
-                self._finish(aid, "uncertain", "failed", "execution_reconciled", {"by": "lookup", "state": "failed"},
-                             error="not found downstream: never dispatched")
-            else:
-                self._finish(aid, "uncertain", "succeeded", "execution_reconciled",
-                             {"by": "lookup", "state": "succeeded"}, result=record)
+            try:
+                if record is None:
+                    self._finish(aid, "uncertain", "failed", "execution_reconciled",
+                                 {"by": "lookup", "state": "failed"}, error="not found downstream: never dispatched")
+                else:
+                    self._finish(aid, "uncertain", "succeeded", "execution_reconciled",
+                                 {"by": "lookup", "state": "succeeded"}, result=record)
+            except Exception as e:  # one bad execution never keeps the gateway from starting
+                print(f"reconciling execution {aid}: {e}", file=sys.stderr)
 
     def resolve(self, action_id, approve, by):
         action = self.store.resolve(action_id, approve, by)

@@ -1,5 +1,6 @@
 """Gateway-owned executor (#9): end to end against the local test payments service."""
 import contextlib
+import dataclasses
 import http.client
 import io
 import json
@@ -12,10 +13,12 @@ import time
 import unittest
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from actionguard import Blocked, Guard, testservice
-from actionguard.executor import ExecutionFailed, canonical, digest, payment_tool
+from actionguard.executor import ExecutionFailed, ExecutionUncertain, canonical, digest, payment_tool
+from actionguard.server import PAYLOAD_RETENTION
 from test_hardening import StubGuard, TempGateway, act
 
 TOKEN = "pay-tok-7f3c9a1e5b2d"  # the downstream credential: must never leave the gateway
@@ -25,6 +28,32 @@ VENDOR = "ACME-VENDOR-0001"
 def registry(url, token=TOKEN, timeout=2.0):
     tool = payment_tool(url, token, timeout)
     return {tool.name: tool}
+
+
+class Canned(BaseHTTPRequestHandler):
+    """Answers every request with the server's fixed (status, raw body)."""
+
+    def log_message(self, *a):
+        pass
+
+    def _answer(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        status, raw = self.server.answer
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    do_GET = do_POST = _answer
+
+
+def canned_service(test, status, raw):
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Canned)
+    srv.answer = (status, raw)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    test.addCleanup(srv.server_close)
+    test.addCleanup(srv.shutdown)
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
 class ExecutorTests(unittest.TestCase):
@@ -198,6 +227,20 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual((code, err["error"]), (409, "policy changed since authorization; resubmit"))
         self.assertEqual(self.payments(), 0)
 
+    def test_exec_window_for_approved_actions_counts_from_approval(self):
+        db = self.t.gw.store.db
+        fresh, stale = self.submit(5000), self.submit(5000)
+        db.execute("UPDATE actions SET ts = ts - 1000")  # submitted long ago...
+        db.commit()
+        for a in (fresh, stale):
+            self.t.call(f"/v1/actions/{a['id']}/approve", {}, token="tok-rev")
+        db.execute("UPDATE actions SET decided_at = decided_at - 1000 WHERE id=?", (stale["id"],))
+        db.commit()
+        self.assertEqual(self.execute(fresh["id"], key="k1")[1]["state"], "succeeded")  # ...approved just now
+        code, err = self.execute(stale["id"], key="k2")
+        self.assertEqual((code, err["error"]), (409, "authorization expired"))
+        self.assertEqual(self.payments(), 1)
+
     def test_exec_window_elapsed_is_refused(self):
         a = self.submit(50)
         self.t.gw.exec_window = 0.05
@@ -248,6 +291,29 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.t.call(path, body, token="tok-root")[0], 409)
         self.assertEqual(self.events(a["id"])[-1][1]["by"], "root")
 
+    def test_non_finite_result_is_uncertain_not_stuck_running(self):
+        _, url = canned_service(self, 201, b'{"payment_id": NaN}')
+        self.t.gw.registry = registry(url)
+        a = self.submit(50)
+        self.assertEqual(self.execute(a["id"])[1]["state"], "uncertain")
+        real = registry(self.svc_url)["transfer_funds"]
+        self.t.gw.registry = {real.name: dataclasses.replace(real, run=lambda args, key: {"x": float("inf")})}
+        b = self.submit(50)
+        self.assertEqual(self.execute(b["id"], key="k2")[1]["state"], "uncertain")
+        self.assertTrue(self.t.gw.store.verify_chain()["ok"])
+
+    def test_startup_survives_a_bad_lookup(self):
+        bad, good = self.submit(50), self.submit(60)
+        self.claim(bad["id"], "k1")
+        _, args = self.claim(good["id"], "k2")
+        self.t.gw.registry["transfer_funds"].run(args, "k2")
+        real = registry(self.svc_url)["transfer_funds"]
+        self.t.options["registry"] = {real.name: dataclasses.replace(
+            real, lookup=lambda key: {"x": float("nan")} if key == "k1" else real.lookup(key))}
+        self.restart()
+        state = {a["id"]: self.t.gw.store.execution(a["id"])["state"] for a in (bad, good)}
+        self.assertEqual(state, {bad["id"]: "uncertain", good["id"]: "succeeded"})
+
     # --- audit, payload store, schema ---------------------------------------------------------
     def test_audit_records_execution_with_digests(self):
         a = self.submit(50)
@@ -270,6 +336,18 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.payload(a["id"])["digest"], digest({"amount": 50, "to_account": VENDOR}))
         self.execute(a["id"])
         self.assertIsNone(self.payload(a["id"]))
+
+    def test_old_payloads_are_purged(self):
+        old, new = self.submit(50), self.submit(60)
+        self.t.gw.store.db.execute("UPDATE p.payloads SET created = created - ? WHERE action_id=?",
+                                   (PAYLOAD_RETENTION + 1, old["id"]))
+        self.t.gw.store.db.commit()
+        deadline = time.monotonic() + 3
+        while self.payload(old["id"]) and time.monotonic() < deadline:
+            time.sleep(0.02)  # the background worker runs every 0.05 s here
+        self.assertIsNone(self.payload(old["id"]))
+        self.assertIsNotNone(self.payload(new["id"]))
+        self.assertEqual(self.execute(old["id"])[1]["error"], "argument snapshot mismatch")
 
     def test_unregistered_tool_returns_400(self):
         code, a = self.t.call("/v1/actions", {"tool": "read_file", "args": {"path": "a.txt"}}, token="tok-bot1")
@@ -332,6 +410,23 @@ class ExecutorTests(unittest.TestCase):
             self.assertNotIn("args_digest", json.dumps(view))
         self.assertEqual(self.events(a["id"])[0][1]["args_digest"], digest(args))  # still audited
 
+    def test_adapter_classifies_by_status_first(self):
+        srv, url = canned_service(self, 402, b"payment required")
+        svc = registry(url, timeout=1)["transfer_funds"]
+        args = {"amount": 1, "to_account": VENDOR}
+        with self.assertRaises(ExecutionFailed):
+            svc.run(args, "c1")
+        srv.answer = (404, b"no such payment")
+        self.assertIsNone(svc.lookup("c1"))
+        for status, raw in ((201, b'{"payment_id": NaN}'), (201, b'{"payment_id": 1e999}'), (503, b"down"),
+                            (201, b"not json")):
+            srv.answer = (status, raw)
+            with self.assertRaises(ExecutionUncertain):
+                svc.run(args, "c1")
+        srv.answer = (200, b'{"payment_id": Infinity}')
+        with self.assertRaises(ExecutionUncertain):
+            svc.lookup("c1")
+
     # --- service and SDK -----------------------------------------------------------------------
     def test_service_requires_token_and_dedupes_keys(self):
         good, bad = registry(self.svc_url)["transfer_funds"], registry(self.svc_url, "nope")["transfer_funds"]
@@ -357,6 +452,41 @@ class SdkExecuteRetryTests(unittest.TestCase):
     @staticmethod
     def network_error():
         raise urllib.error.URLError("connection reset")
+
+    @staticmethod
+    def bad_gateway():
+        raise urllib.error.HTTPError("http://x", 502, "Bad Gateway", {}, io.BytesIO(b"{}"))
+
+    @staticmethod
+    def running(g):
+        def answer():
+            key = next(b for _, p, b in g.sent if p.endswith("/execute"))["idempotency_key"]
+            return {"action_id": 7, "state": "running", "idempotency_key": key}
+        return answer
+
+    def assert_uncertain(self, g, words):
+        with self.assertRaises(Blocked) as cm:
+            g.execute("transfer_funds", amount=1, to_account=VENDOR)
+        self.assertEqual(cm.exception.action["status"], "execution-uncertain")
+        self.assertIn(words, str(cm.exception))
+        self.assertIn("GET /v1/actions/7/execution", str(cm.exception))
+
+    def test_5xx_on_execute_is_uncertain(self):
+        g = StubGuard([act("allowed", id=7, tool="transfer_funds"), self.bad_gateway])
+        self.assert_uncertain(g, "may have executed action 7")
+
+    def test_lost_gateway_while_running_is_uncertain(self):
+        g = StubGuard([])
+        g.responses = [act("allowed", id=7, tool="transfer_funds"), self.running(g), self.network_error]
+        self.assert_uncertain(g, "lost the gateway while action 7 was running")
+
+    def test_cancel_stops_the_execution_poll(self):
+        g = StubGuard([])
+        g.responses = [act("allowed", id=7, tool="transfer_funds"), self.running(g)]
+        threading.Timer(0.1, g.cancel).start()
+        with self.assertRaises(Blocked) as cm:
+            g.execute("transfer_funds", amount=1, to_account=VENDOR)
+        self.assertEqual(cm.exception.action["status"], "cancelled")
 
     def test_retry_reuses_the_key(self):
         g = StubGuard([act("allowed", id=7, tool="transfer_funds"), self.network_error, lambda: {
