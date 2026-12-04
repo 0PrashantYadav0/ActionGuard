@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import queue
 import re
 import secrets
@@ -14,8 +15,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .engine import Engine, Policy, PolicyError
+from .executor import ExecutionFailed, canonical, digest, payment_tool, validate
 from .redact import redact
-from .store import STATUSES, Store
+from .store import STATUSES, Refused, Store
 
 HERE = Path(__file__).resolve().parent
 DASHBOARD = HERE / "dashboard.html"
@@ -25,6 +27,8 @@ MAX_BODY = 1_000_000
 NAME_RX = re.compile(r"^[\w.\-:]{1,64}\Z")
 MAX_DEPTH = 32  # nesting limit for action arguments
 MAX_ID = 2 ** 63 - 1  # SQLite INTEGER range
+KEY_RX = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z")  # idempotency keys
+PAYLOAD_RETENTION = 86400  # seconds an unexecuted payload snapshot is kept
 
 
 def _too_deep(value, limit=MAX_DEPTH):
@@ -91,8 +95,11 @@ class Principals:
 class Gateway:
     """Everything the HTTP layer needs, kept separate so tests can drive it directly."""
 
-    def __init__(self, policy_path, db_path, principals, principals_path=None, expiry_interval=1.0):
+    def __init__(self, policy_path, db_path, principals, principals_path=None, expiry_interval=1.0,
+                 registry=None, exec_window=300.0):
         self.policy_path = policy_path
+        self.registry = registry or {}  # tool name -> executor.Tool the gateway runs itself
+        self.exec_window = exec_window  # seconds an authorization stays executable
         self.principals_path = principals_path
         self.engine = Engine(Policy.load(policy_path))
         self.store = Store(db_path)
@@ -103,7 +110,8 @@ class Gateway:
         self.session_lock = threading.Lock()  # principals swap and session creation never interleave
         self.subscribers = []
         self.sub_lock = threading.Lock()
-        self.lock = threading.Lock()  # submit and lockdown never interleave
+        self.lock = threading.Lock()  # submit, execution admission, lockdown and policy swaps never interleave
+        self._recover_executions()
         self._stop = threading.Event()
         self._expirer = threading.Thread(target=self._expire_loop, args=(expiry_interval,), daemon=True)
         self._expirer.start()
@@ -123,12 +131,78 @@ class Gateway:
                     self.subscribers.remove(q)
 
     def submit(self, agent, tool, args):
+        spec = self.registry.get(tool)
+        if spec and (err := validate(spec, args)):
+            raise Refused(400, err)
         with self.lock:
             p = self.engine.policy
             verdict = self.engine.evaluate(agent, tool, args, policy=p)  # decided on the original arguments
-            action = self.store.record(agent, tool, redact(args, p.redact_fields), verdict, p.approval_timeout)
+            action = self.store.record(agent, tool, redact(args, p.redact_fields), verdict, p.approval_timeout,
+                                       digest(args), canonical(args) if spec else None)
         self.publish("action", action)
         return action
+
+    # --- gateway-owned execution ---------------------------------------------
+    def execute(self, action_id, agent, key, client_digest=None):
+        """Run an authorized action with the gateway's own credentials. Never retries a dispatch."""
+        action = self.store.get(action_id)
+        if not action or action["agent"] != agent:
+            raise Refused(404, "not found")
+        spec = self.registry.get(action["tool"])
+        if not spec:
+            raise Refused(400, "tool is not executed by the gateway")
+        with self.lock:  # lockdown and policy reloads cannot slip between the checks and the claim
+            execution, args = self.store.claim_execution(action_id, agent, key, client_digest,
+                                                         self.engine.policy.digest, self.exec_window)
+        if args is None:  # this key already claimed the action: report, never dispatch again
+            return execution
+        self.publish("action", self.store.get(action_id))
+        try:
+            result = spec.run(args, key)
+        except ExecutionFailed as e:
+            return self._finish(action_id, "running", "failed", error=e)
+        except Exception as e:  # timeout, 5xx, adapter bug: it may have happened downstream
+            return self._finish(action_id, "running", "uncertain", error=e)
+        return self._finish(action_id, "running", "succeeded", result=result)
+
+    def _finish(self, action_id, frm, to, event=None, data=None, result=None, error=None):
+        fields = self.engine.policy.redact_fields
+        data = dict(data or {})
+        if error is not None:
+            error = redact(str(error)[:500] or type(error).__name__, fields)
+            data["error"] = error
+        if result is not None:
+            data["result_digest"] = digest(result)
+            result = redact(result, fields)
+        execution = self.store.finish_execution(action_id, frm, to, event or f"execution_{to}", data, result, error)
+        if execution:
+            self.publish("action", self.store.get(action_id))
+        return execution
+
+    def reconcile(self, action_id, state, note, by):
+        """Resolve an uncertain execution by hand. None if it is not uncertain."""
+        return self._finish(action_id, "uncertain", state, "execution_reconciled",
+                            {"by": by, "state": state, "note": redact(note, self.engine.policy.redact_fields)})
+
+    def _recover_executions(self):
+        """After a crash nobody knows whether a running dispatch happened: mark it uncertain, then ask
+        the downstream service by idempotency key. Never re-dispatch."""
+        for aid, _, _ in self.store.executions_in("running"):
+            self._finish(aid, "running", "uncertain", data={"reason": "gateway restarted during execution"})
+        # ponytail: lookups run one by one at startup; move them to the worker if many pile up
+        for aid, tool, key in self.store.executions_in("uncertain"):
+            if tool not in self.registry:
+                continue
+            try:
+                record = self.registry[tool].lookup(key)
+            except Exception:  # service still unsure or down: stays uncertain for an admin
+                continue
+            if record is None:
+                self._finish(aid, "uncertain", "failed", "execution_reconciled", {"by": "lookup", "state": "failed"},
+                             error="not found downstream: never dispatched")
+            else:
+                self._finish(aid, "uncertain", "succeeded", "execution_reconciled",
+                             {"by": "lookup", "state": "succeeded"}, result=record)
 
     def resolve(self, action_id, approve, by):
         action = self.store.resolve(action_id, approve, by)
@@ -144,6 +218,7 @@ class Gateway:
         while not self._stop.wait(interval):
             try:
                 self.expire()
+                self.store.purge_payloads(time.time() - PAYLOAD_RETENTION)
             except Exception as e:  # keep the worker alive; the next tick retries
                 print(f"expiry worker: {e}", file=sys.stderr)
 
@@ -268,13 +343,16 @@ def make_handler(gw):
             if path == "/v1/me":
                 return self._send(200, {"name": who[0], "role": who[1]}) if who else \
                     self._send(401, {"error": "not logged in"})
-            if m := re.fullmatch(r"/v1/actions/(\d+)", path):
+            if m := re.fullmatch(r"/v1/actions/(\d+)(/execution)?", path):
                 if not self._require(who, "agent"):
                     return
                 action = gw.store.get(int(m[1])) if int(m[1]) <= MAX_ID else None
                 if not action or (who[1] == "agent" and action["agent"] != who[0]):
                     return self._send(404, {"error": "not found"})  # agents can't probe others' IDs
-                return self._send(200, action)
+                if not m[2]:
+                    return self._send(200, action)
+                execution = gw.store.execution(action["id"])
+                return self._send(200, execution) if execution else self._send(404, {"error": "no execution"})
             if path == "/v1/actions":
                 if not self._require(who, "agent"):
                     return
@@ -338,7 +416,28 @@ def make_handler(gw):
                     return self._send(400, {"error": "tool must match " + NAME_RX.pattern})
                 if not isinstance(args, dict):
                     return self._send(400, {"error": "args must be an object"})
-                return self._send(201, gw.submit(who[0], tool, args))
+                try:
+                    return self._send(201, gw.submit(who[0], tool, args))
+                except Refused as e:
+                    return self._send(e.code, {"error": str(e)})
+
+            if m := re.fullmatch(r"/v1/actions/(\d+)/execute", path):
+                if not self._require(who, "agent"):
+                    return
+                if who[1] != "agent":
+                    return self._send(403, {"error": "only agent credentials execute actions"})
+                key, client_digest = body.get("idempotency_key"), body.get("args_digest")
+                if not (isinstance(key, str) and KEY_RX.match(key)):
+                    return self._send(400, {"error": "idempotency_key must match " + KEY_RX.pattern})
+                if client_digest is not None and not (isinstance(client_digest, str)
+                                                      and re.fullmatch(r"[0-9a-f]{64}", client_digest)):
+                    return self._send(400, {"error": "args_digest must be 64 lowercase hex characters"})
+                try:
+                    if int(m[1]) > MAX_ID:
+                        raise Refused(404, "not found")
+                    return self._send(200, gw.execute(int(m[1]), who[0], key, client_digest))
+                except Refused as e:
+                    return self._send(e.code, {"error": str(e)})
 
             if m := re.fullmatch(r"/v1/actions/(\d+)/(approve|reject)", path):
                 if not self._require(who, "reviewer"):
@@ -365,6 +464,13 @@ def make_handler(gw):
                     return self._send(400, {"error": f"policy rejected, old policy kept: {e}",
                                             "active_digest": gw.engine.policy.digest})
                 return self._send(200, {"policy": gw.engine.policy.name, "digest": gw.engine.policy.digest})
+            if m := re.fullmatch(r"/v1/actions/(\d+)/reconcile", path):
+                state, note = body.get("state"), body.get("note")
+                if state not in ("succeeded", "failed") or not isinstance(note, str):
+                    return self._send(400, {"error": "state must be succeeded or failed, note a string"})
+                execution = gw.reconcile(int(m[1]), state, note, who[0]) if int(m[1]) <= MAX_ID else None
+                return self._send(200, execution) if execution else \
+                    self._send(409, {"error": "no uncertain execution for this action"})
             if path == "/v1/principals/reload":
                 if not gw.principals_path:
                     return self._send(400, {"error": "gateway was not started with --principals"})
@@ -423,6 +529,8 @@ def main(argv=None):
     ap.add_argument("--demo", action="store_true", help="use the demo policy and PUBLIC demo credentials")
     ap.add_argument("--db", default="actionguard.db")
     ap.add_argument("--hash-token", metavar="TOKEN", help="print the SHA-256 to put in a principals file, then exit")
+    ap.add_argument("--payment-service", metavar="URL",
+                    help="execute transfer_funds through this payments service (token: ACTIONGUARD_PAYMENT_TOKEN)")
     a = ap.parse_args(argv)
 
     if a.hash_token:
@@ -434,9 +542,16 @@ def main(argv=None):
     else:
         sys.exit("No credentials configured. Pass --principals <file> (see docs), or --demo for a local demo "
                  "with public demo tokens.")
+    registry = {}
+    if a.payment_service:
+        token = os.environ.get("ACTIONGUARD_PAYMENT_TOKEN")
+        if not token:
+            sys.exit("--payment-service needs the downstream token in ACTIONGUARD_PAYMENT_TOKEN.")
+        tool = payment_tool(a.payment_service, token)
+        registry[tool.name] = tool
     policy = a.policy or str(DEMO_POLICY if a.demo else DEFAULT_POLICY)
     try:
-        gw = Gateway(policy, a.db, principals, principals_path=a.principals)
+        gw = Gateway(policy, a.db, principals, principals_path=a.principals, registry=registry)
     except PolicyError as e:
         sys.exit(f"Invalid policy {policy}: {e}")
     httpd = serve(gw, a.host, a.port)
@@ -444,6 +559,8 @@ def main(argv=None):
     print(f"ActionGuard gateway  ->  http://{a.host}:{a.port}/")
     print(f"policy: {gw.engine.policy.name} ({len(gw.engine.policy.rules)} rules, "
           f"digest {gw.engine.policy.digest[:12]})   db: {a.db}   lockdown: {gw.engine.lockdown}")
+    if registry:
+        print(f"gateway-owned execution: {', '.join(registry)} -> {a.payment_service}")
     if a.demo and not a.principals:
         print("DEMO MODE: public credentials. Dashboard login: demo-admin-token. Never expose this port.")
     try:

@@ -41,9 +41,10 @@ class TempGateway:
         self.policy = write_policy(self.tmp.name, **policy_changes)
         self.db = str(Path(self.tmp.name) / "t.db")
         self.interval = interval
+        self.options = {}  # extra Gateway keyword arguments
 
     def start(self):
-        self.gw = Gateway(self.policy, self.db, principals(), expiry_interval=self.interval)
+        self.gw = Gateway(self.policy, self.db, principals(), expiry_interval=self.interval, **self.options)
         self.httpd = serve(self.gw, port=0)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()

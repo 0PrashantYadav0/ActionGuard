@@ -85,6 +85,23 @@ If the gateway can't be reached or answers with anything unexpected, the SDK fai
 `Blocked`. A call held for review waits at most `max_wait` seconds (default 300). The function runs
 on a private copy of the arguments that were checked, so changing them during review has no effect.
 
+### Gateway-owned execution (payments)
+
+For `transfer_funds` the gateway can run the tool itself, so the agent never holds the payment
+credential. Start the gateway with the downstream URL and keep the token in the gateway's environment:
+
+```bash
+PAYMENT_SERVICE_TOKEN=s3cret python -m actionguard.testservice --port 8800   # local test service
+ACTIONGUARD_PAYMENT_TOKEN=s3cret python -m actionguard --demo --payment-service http://127.0.0.1:8800
+```
+
+```python
+receipt = guard.execute("transfer_funds", amount=250, to_account="ACME-VENDOR-0001")
+```
+
+`guard.execute` checks, waits for approval if needed, then asks the gateway to run the approved
+snapshot once (idempotency key) and returns the service's result, or raises `Blocked`.
+
 ## Repository layout
 
 | Path | What it is |
@@ -92,7 +109,9 @@ on a private copy of the arguments that were checked, so changing them during re
 | `actionguard/engine.py` | Policy validation, rule matching, risk scoring, rate limit, kill switch |
 | `actionguard/store.py` | SQLite action store, settings (lockdown), hash-chained audit ledger |
 | `actionguard/server.py` | HTTP API, credentials and roles, browser sessions, server-sent events, expiry worker |
-| `actionguard/sdk.py` | Client SDK (`Guard`, `@protect`, `Blocked`) |
+| `actionguard/sdk.py` | Client SDK (`Guard`, `@protect`, `Guard.execute`, `Blocked`) |
+| `actionguard/executor.py` | Registry of gateway-executed tools, argument schemas, payment adapter |
+| `actionguard/testservice.py` | Controlled local payments service for the executor |
 | `actionguard/redact.py` | Removes secrets from arguments before they are stored or shown |
 | `actionguard/policies/` | `default.json` (conservative) and `demo.json` (used only with `--demo`) |
 | `actionguard/dashboard.html` | Single-file live console |
@@ -111,6 +130,9 @@ on a private copy of the arguments that were checked, so changing them during re
 | GET | `/v1/actions/{id}` | agent (own), reviewer | Poll an action (the SDK uses this while waiting for review) |
 | GET | `/v1/actions?status=&limit=&before=` | agent (own), reviewer | List actions |
 | POST | `/v1/actions/{id}/approve` \| `/reject` | reviewer | Human decision (fails if overdue, revoked or in lockdown) |
+| POST | `/v1/actions/{id}/execute` | agent (own) | Gateway runs an allowed/approved registered tool once per idempotency key |
+| GET | `/v1/actions/{id}/execution` | agent (own), reviewer | Execution state and result |
+| POST | `/v1/actions/{id}/reconcile` | admin | Resolve an `uncertain` execution by hand |
 | POST | `/v1/lockdown` | admin | Kill switch on/off (`{"enabled": true}`); persisted; revokes pending approvals |
 | POST | `/v1/policy/reload` | admin | Hot-reload the policy file (the old one is kept if the new one is invalid) |
 | POST | `/v1/principals/reload` | admin | Reload credentials (revocation) |

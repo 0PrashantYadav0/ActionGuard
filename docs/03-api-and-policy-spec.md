@@ -52,6 +52,55 @@ The default policy (`acme-default-v2`) no longer allows: test runners and shell 
 
 `Guard(agent, url, token=None, poll_seconds=1.0, max_wait=300.0, on_pending=None)`; `token` defaults to env `ACTIONGUARD_TOKEN`. Responses are validated (object, integer `id`, known `status`, matching `tool`, `agent` and, while polling, `id`); anything else raises `Blocked` with status `invalid-response` and does not echo the response. Waiting stops after `max_wait` (`approval-timeout`) or `guard.cancel()` (`cancelled`). `@protect` takes a JSON snapshot of the bound arguments, checks it, and calls the function with a fresh copy of that snapshot, supporting positional-only, keyword-only, `*args` and `**kwargs`. Async and generator functions are rejected with `TypeError`.
 
+### 0.7 Gateway-owned execution (issue #9, after 1.1)
+
+Tools in the gateway's registry are executed by the gateway with its own downstream credential (design:
+[architecture §13](02-architecture.md#13-gateway-owned-execution-issue-9)). The only registered tool today
+is `transfer_funds` (`amount: number`, `to_account: string` required; `memo: string` optional), enabled by
+starting the gateway with `--payment-service URL` and the token in env `ACTIONGUARD_PAYMENT_TOKEN` (the
+gateway refuses to start with the flag and no token). Unregistered tools behave as before.
+
+- `POST /v1/actions` for a registered tool validates `args` against its schema: unknown or missing keys,
+  wrong types (booleans are not numbers) or strings over 10,000 characters → `400`, nothing recorded.
+- Every action record gains `args_digest` (sha256 of the canonical JSON of the original arguments:
+  sorted keys, separators `,` `:`) and `execution` (`null` or the execution state).
+
+**`POST /v1/actions/{id}/execute`** (agent role only: reviewer/admin → `403`; another agent's action → `404`)
+
+| Field | Type | Required | Constraint |
+|---|---|---|---|
+| `idempotency_key` | string | yes | `^[A-Za-z0-9_.:-]{1,128}$`, scoped to the agent |
+| `args_digest` | string | no | 64 lowercase hex; must equal the action's `args_digest` |
+
+| Code | Body |
+|---|---|
+| 200 | Execution record (below). A repeated key returns the existing record and dispatches nothing; it may still be `running`, so poll |
+| 400 | Bad key or digest format, or `tool is not executed by the gateway` |
+| 409 | `not executable: status <s>` / `lockdown is on` / `policy changed since authorization; resubmit` / `authorization expired` (older than 300 s: `ts` for allowed, `decided_at` for approved) / `already claimed` (another key) / `idempotency key already used for another action` / `argument snapshot mismatch` |
+
+Execution record: `{"action_id", "state", "idempotency_key", "started", "finished", "result", "error",
+"args_digest", "policy_digest"}`. `state` is `running`, `succeeded`, `failed` (definitely not done: 4xx,
+connection refused, or a startup lookup found nothing) or `uncertain` (timeout, 5xx, crash; the gateway never
+retries). `result` is redacted with the policy's `redact_fields`.
+
+**`GET /v1/actions/{id}/execution`**: owner agent or reviewer+; `200` execution record, `404` if the action
+is not visible or has no execution.
+
+**`POST /v1/actions/{id}/reconcile`** (admin): body `{"state": "succeeded" | "failed", "note": str}` resolves
+an `uncertain` execution after checking the downstream system by hand. `200` execution record; `409` if the
+action has no uncertain execution; `400` for a bad body. Audited as `execution_reconciled` with `by`.
+
+Audit events: `execution_started {by, idempotency_key, policy_digest, args_digest}`, `execution_succeeded`,
+`execution_failed`, `execution_uncertain` and `execution_reconciled`, each with `policy_digest`,
+`args_digest` and, where relevant, `error`, `result_digest`, `reason`, `by`, `state`, `note`. Every
+transition also publishes an `action` event on `/v1/events`.
+
+**SDK** `Guard.execute(tool, **args)`: snapshots the arguments, runs the usual check and approval wait,
+then `POST`s `/execute` with a fresh `uuid4().hex` key and the local `args_digest`. A network error on that
+`POST` is retried once with the same key. While `running` it polls `/execution` every `poll_seconds` up to
+`max_wait`. Returns `result` on `succeeded`; otherwise raises `Blocked` with status `execution-failed`,
+`execution-uncertain` or `execution-timeout`.
+
 ## 1. Conventions
 
 - Base URL: `http://127.0.0.1:8700` (change with `--host` / `--port`).

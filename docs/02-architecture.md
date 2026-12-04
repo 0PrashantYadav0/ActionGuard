@@ -557,3 +557,90 @@ None of the following is implemented. It is the planned evolution path.
 | Enforcement | Cooperative SDK in the agent process | Tools behind the gateway (proxy/MCP gateway) or in a sandbox, so that the agent holds no raw credentials |
 | Audit | Internal hash chain | Periodic external anchoring of the head hash (transparency log, WORM storage) |
 | Expiry | Lazy, on GET / SSE keepalive | Background scheduler |
+
+---
+
+## 13. Gateway-owned execution (issue #9)
+
+For tools in the gateway's **registry** the agent no longer runs the tool. It asks the gateway to run an
+action that is already `allowed` or `approved`, and the gateway calls the downstream service with a
+credential only the gateway holds. Tools outside the registry behave exactly as before: the SDK checks,
+and the agent process runs the function. Bypass by an agent that still holds raw credentials for those
+tools remains possible until deployment isolation exists (issue #10).
+
+**Components** (`actionguard/executor.py`): a `Tool` is a name, an argument schema (`params`: name →
+`string | integer | number | boolean`, a `required` set), `run(args, idempotency_key)` and
+`lookup(idempotency_key)`. `validate(tool, args)` rejects unknown or missing keys, wrong types (a
+boolean is not a number) and strings over 10,000 characters; a registered tool with invalid arguments is
+refused at `POST /v1/actions` with 400 and nothing is recorded. The first adapter, `transfer_funds`, talks
+to a payments service (`actionguard/testservice.py` is a controlled local stand-in). It is registered only
+when the gateway starts with `--payment-service URL` and `ACTIONGUARD_PAYMENT_TOKEN`.
+
+**Argument binding.** At submission the gateway computes `args_digest = sha256(canonical JSON of the
+original arguments)` (sorted keys, no spaces), stores it in `actions.args_digest` and in the `evaluated`
+audit event. For registered tools the unredacted canonical JSON goes to the **payload store**, a second
+SQLite file `<db>.payloads` created with mode `0600` and attached to the main connection so a payload
+is written and deleted in the same transaction as its action. `actions.args` stays the redacted copy.
+Payloads are deleted when an execution finishes (succeeded, failed or uncertain), when the action ends
+denied, rejected, expired or revoked, and by the background worker after 24 hours.
+
+**Admission** (`Store.claim_execution`, run while holding the gateway lock so lockdown and policy
+reloads cannot interleave). In one transaction:
+
+1. The caller must be the owning agent, else 404.
+2. An execution with the same `(agent, idempotency_key)` already exists: the same action returns it
+   unchanged and nothing is dispatched; a different action is refused.
+3. Refused with 409 when the status is not `allowed`/`approved`, lockdown is on, the policy digest
+   recorded at authorization differs from the active one (resubmit; the action is not re-evaluated),
+   the authorization is older than `exec_window` (300 s; `ts` for allowed, `decided_at` for approved),
+   the action already has an execution under another key, or the client digest, the payload digest or
+   `sha256(payload)` differs from `actions.args_digest`.
+4. Otherwise an `executions` row is inserted as `running` and `execution_started` is audited with the
+   caller, the key and both digests. The payload snapshot is what gets dispatched.
+
+**Dispatch** runs outside every lock and is never retried.
+
+```mermaid
+stateDiagram-v2
+    [*] --> running: claim (execution_started)
+    running --> succeeded: adapter returned
+    running --> failed: ExecutionFailed (4xx, connection refused)
+    running --> uncertain: timeout, 5xx, other error, gateway restart
+    uncertain --> succeeded: lookup found it / admin reconcile
+    uncertain --> failed: lookup 404 / admin reconcile
+```
+
+Each transition appends `execution_succeeded`, `execution_failed`, `execution_uncertain` or
+`execution_reconciled` with the policy and argument digests (plus `error` or `result_digest`), deletes
+the payload and publishes the action on the event stream. The stored `result` is redacted with the
+policy's `redact_fields`. Action records gain an `execution` field (`null` or the state), so the
+dashboard can show authorization and execution separately.
+
+**Crash recovery.** When the gateway starts, every `running` execution becomes `uncertain` (the gateway
+cannot know whether the call left the process). For every uncertain execution it then asks the service
+by idempotency key: a record means `succeeded`, a 404 means `failed` (never dispatched), and an error
+leaves it `uncertain` for an admin to resolve with `POST /v1/actions/{id}/reconcile`. Idempotency keys
+make a repeated request safe within one service; ActionGuard does not promise exactly-once effects for
+services without idempotency support.
+
+```mermaid
+erDiagram
+    ACTIONS ||--o| EXECUTIONS : "is executed as"
+    ACTIONS ||--o| PAYLOADS : "snapshot (separate 0600 file)"
+    EXECUTIONS {
+        INTEGER action_id PK
+        TEXT agent
+        TEXT idem_key "UNIQUE(agent, idem_key)"
+        TEXT state "running | succeeded | failed | uncertain"
+        REAL started
+        REAL finished
+        TEXT result "redacted JSON"
+        TEXT error
+    }
+    PAYLOADS {
+        INTEGER action_id PK
+        TEXT digest
+        TEXT args "canonical JSON, unredacted"
+        REAL created
+    }
+```
