@@ -145,12 +145,17 @@ class Guard:
         path, body = f"/v1/actions/{action_id}/execute", {"idempotency_key": key, "args_digest": digest(args)}
         deadline = time.monotonic() + self.max_wait
         with _fail_closed(tool):
-            try:
-                ex = self._call("POST", path, body)
-            except urllib.error.HTTPError:
-                raise
-            except (urllib.error.URLError, OSError, http.client.HTTPException):
-                ex = self._call("POST", path, body)  # same key: the gateway dispatches at most once
+            for attempt in (1, 2):  # a retry reuses the key: the gateway dispatches at most once
+                try:
+                    ex = self._call("POST", path, body)
+                    break
+                except urllib.error.HTTPError:
+                    raise
+                except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                    if attempt == 2:
+                        raise _local_block(tool, "execution-uncertain", (
+                            f"gateway may have executed action {action_id}; check "
+                            f"GET /v1/actions/{action_id}/execution")) from e
             ex = self._valid_execution(ex, tool, action_id, key)
             while ex["state"] == "running":
                 if time.monotonic() >= deadline:

@@ -4,17 +4,19 @@ import http.client
 import io
 import json
 import os
+import queue
 import socket
 import stat
 import threading
 import time
 import unittest
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from actionguard import Blocked, Guard, testservice
 from actionguard.executor import ExecutionFailed, canonical, digest, payment_tool
-from test_hardening import TempGateway
+from test_hardening import StubGuard, TempGateway, act
 
 TOKEN = "pay-tok-7f3c9a1e5b2d"  # the downstream credential: must never leave the gateway
 VENDOR = "ACME-VENDOR-0001"
@@ -72,11 +74,10 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(ex["state"], "succeeded")
         self.assertEqual(ex["result"], {"payment_id": 1, "amount": 50, "to_account": VENDOR, "memo": "invoice 7"})
         self.assertEqual((ex["idempotency_key"], ex["args_digest"], ex["policy_digest"]),
-                         ("k1", a["args_digest"], a["policy_digest"]))
+                         ("k1", digest({"amount": 50, "to_account": VENDOR, "memo": "invoice 7"}), a["policy_digest"]))
         self.assertEqual(self.payments(), 1)
         self.assertEqual(self.t.call(f"/v1/actions/{a['id']}", token="tok-bot1")[1]["execution"], "succeeded")
-        for tok in ("tok-bot1", "tok-rev"):
-            self.assertEqual(self.t.call(f"/v1/actions/{a['id']}/execution", token=tok), (200, ex))
+        self.assertEqual(self.t.call(f"/v1/actions/{a['id']}/execution", token="tok-bot1"), (200, ex))
 
     def test_review_path_executes_only_after_approval(self):
         a = self.submit(5000)
@@ -243,6 +244,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.t.call(path, body, token="tok-rev")[0], 403)
         code, ex = self.t.call(path, body, token="tok-root")
         self.assertEqual((code, ex["state"]), (200, "failed"))
+        self.assertNotIn("args_digest", ex)
         self.assertEqual(self.t.call(path, body, token="tok-root")[0], 409)
         self.assertEqual(self.events(a["id"])[-1][1]["by"], "root")
 
@@ -265,7 +267,7 @@ class ExecutorTests(unittest.TestCase):
         mode = stat.S_IMODE(os.stat(self.t.db + ".payloads").st_mode)
         self.assertEqual(mode, 0o600)
         a = self.submit(50)
-        self.assertEqual(self.payload(a["id"])["digest"], a["args_digest"])
+        self.assertEqual(self.payload(a["id"])["digest"], digest({"amount": 50, "to_account": VENDOR}))
         self.execute(a["id"])
         self.assertIsNone(self.payload(a["id"]))
 
@@ -311,6 +313,25 @@ class ExecutorTests(unittest.TestCase):
         for surface in surfaces:
             self.assertNotIn(TOKEN, surface)
 
+    def test_args_digest_reaches_only_the_owner(self):
+        events = queue.Queue()
+        self.t.gw.subscribers.append(events)
+        args = {"amount": 50, "to_account": VENDOR}
+        a = self.submit(**args)
+        self.assertNotIn("args_digest", a)
+        code, ex = self.execute(a["id"], args_digest=digest(args))  # the owner binds its own digest
+        self.assertEqual((code, ex["state"], ex["args_digest"]), (200, "succeeded", digest(args)))
+        self.assertEqual(self.t.call(f"/v1/actions/{a['id']}/execution", token="tok-bot1")[1]["args_digest"],
+                         digest(args))
+        seen = [self.t.call(p, token=tok)[1] for tok in ("tok-rev", "tok-root")
+                for p in ("/v1/actions", f"/v1/actions/{a['id']}", f"/v1/actions/{a['id']}/execution")]
+        self.assertEqual(seen[2]["state"], "succeeded")
+        seen += [events.get_nowait() for _ in range(events.qsize())]
+        self.assertGreaterEqual(len(seen), 9)
+        for view in seen:
+            self.assertNotIn("args_digest", json.dumps(view))
+        self.assertEqual(self.events(a["id"])[0][1]["args_digest"], digest(args))  # still audited
+
     # --- service and SDK -----------------------------------------------------------------------
     def test_service_requires_token_and_dedupes_keys(self):
         good, bad = registry(self.svc_url)["transfer_funds"], registry(self.svc_url, "nope")["transfer_funds"]
@@ -330,6 +351,29 @@ class ExecutorTests(unittest.TestCase):
             guard.execute("transfer_funds", amount=25, to_account=VENDOR, memo="~/.ssh/id_rsa")
         self.assertEqual(cm.exception.action["status"], "denied")
         self.assertEqual(self.payments(), 1)
+
+
+class SdkExecuteRetryTests(unittest.TestCase):
+    @staticmethod
+    def network_error():
+        raise urllib.error.URLError("connection reset")
+
+    def test_retry_reuses_the_key(self):
+        g = StubGuard([act("allowed", id=7, tool="transfer_funds"), self.network_error, lambda: {
+            "action_id": 7, "state": "succeeded", "idempotency_key": g.sent[-1][2]["idempotency_key"],
+            "result": {"payment_id": 1}}])
+        self.assertEqual(g.execute("transfer_funds", amount=1, to_account=VENDOR), {"payment_id": 1})
+        posts = [body for method, path, body in g.sent if path == "/v1/actions/7/execute"]
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0], posts[1])
+
+    def test_two_network_failures_are_uncertain_not_unreachable(self):
+        g = StubGuard([act("allowed", id=7, tool="transfer_funds"), self.network_error])
+        with self.assertRaises(Blocked) as cm:
+            g.execute("transfer_funds", amount=1, to_account=VENDOR)
+        self.assertEqual(cm.exception.action["status"], "execution-uncertain")
+        self.assertIn("GET /v1/actions/7/execution", str(cm.exception))
+        self.assertEqual(len([s for s in g.sent if s[1] == "/v1/actions/7/execute"]), 2)
 
 
 if __name__ == "__main__":

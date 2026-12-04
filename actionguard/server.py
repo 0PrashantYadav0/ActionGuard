@@ -352,7 +352,11 @@ def make_handler(gw):
                 if not m[2]:
                     return self._send(200, action)
                 execution = gw.store.execution(action["id"])
-                return self._send(200, execution) if execution else self._send(404, {"error": "no execution"})
+                if not execution:
+                    return self._send(404, {"error": "no execution"})
+                if who[1] != "agent":  # only the owning agent sees the digest of the unredacted arguments
+                    del execution["args_digest"]
+                return self._send(200, execution)
             if path == "/v1/actions":
                 if not self._require(who, "agent"):
                     return
@@ -469,8 +473,10 @@ def make_handler(gw):
                 if state not in ("succeeded", "failed") or not isinstance(note, str):
                     return self._send(400, {"error": "state must be succeeded or failed, note a string"})
                 execution = gw.reconcile(int(m[1]), state, note, who[0]) if int(m[1]) <= MAX_ID else None
-                return self._send(200, execution) if execution else \
-                    self._send(409, {"error": "no uncertain execution for this action"})
+                if not execution:
+                    return self._send(409, {"error": "no uncertain execution for this action"})
+                del execution["args_digest"]  # owner agent only
+                return self._send(200, execution)
             if path == "/v1/principals/reload":
                 if not gw.principals_path:
                     return self._send(400, {"error": "gateway was not started with --principals"})
@@ -550,6 +556,7 @@ def main(argv=None):
         tool = payment_tool(a.payment_service, token)
         registry[tool.name] = tool
     policy = a.policy or str(DEMO_POLICY if a.demo else DEFAULT_POLICY)
+    os.umask(0o077)  # db, payload store and SQLite journals are private to the gateway user
     try:
         gw = Gateway(policy, a.db, principals, principals_path=a.principals, registry=registry)
     except PolicyError as e:

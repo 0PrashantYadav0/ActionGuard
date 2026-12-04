@@ -578,7 +578,9 @@ when the gateway starts with `--payment-service URL` and `ACTIONGUARD_PAYMENT_TO
 
 **Argument binding.** At submission the gateway computes `args_digest = sha256(canonical JSON of the
 original arguments)` (sorted keys, no spaces), stores it in `actions.args_digest` and in the `evaluated`
-audit event. For registered tools the unredacted canonical JSON goes to the **payload store**, a second
+audit event. Being an unsalted hash of unredacted data, it is returned only to the owning agent (in its
+execution record), never in action records or events. The gateway runs with `umask 077`, so the
+database, payload store and SQLite journals are private to the gateway user. For registered tools the unredacted canonical JSON goes to the **payload store**, a second
 SQLite file `<db>.payloads` created with mode `0600` and attached to the main connection so a payload
 is written and deleted in the same transaction as its action. `actions.args` stays the redacted copy.
 Payloads are deleted when an execution finishes (succeeded, failed or uncertain), when the action ends

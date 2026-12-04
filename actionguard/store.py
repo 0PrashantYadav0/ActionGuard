@@ -322,4 +322,5 @@ def _row(r):
     d = dict(r)
     d["args"] = json.loads(d["args"])
     d["reasons"] = json.loads(d["reasons"])
+    del d["args_digest"]  # an unsalted hash of the unredacted arguments: owner's execution record only
     return d

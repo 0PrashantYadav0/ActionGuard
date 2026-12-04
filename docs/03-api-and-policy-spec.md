@@ -62,15 +62,17 @@ gateway refuses to start with the flag and no token). Unregistered tools behave 
 
 - `POST /v1/actions` for a registered tool validates `args` against its schema: unknown or missing keys,
   wrong types (booleans are not numbers) or strings over 10,000 characters → `400`, nothing recorded.
-- Every action record gains `args_digest` (sha256 of the canonical JSON of the original arguments:
-  sorted keys, separators `,` `:`) and `execution` (`null` or the execution state).
+- Every action record gains `execution` (`null` or the execution state).
+- `args_digest` is sha256 of the canonical JSON of the original arguments (sorted keys, separators `,` `:`).
+  It is an unsalted hash of unredacted data, so it is stored in the database, payload store and audit but
+  returned only to the owning agent, in its execution record; action records and events never carry it.
 
 **`POST /v1/actions/{id}/execute`** (agent role only: reviewer/admin → `403`; another agent's action → `404`)
 
 | Field | Type | Required | Constraint |
 |---|---|---|---|
 | `idempotency_key` | string | yes | `^[A-Za-z0-9_.:-]{1,128}$`, scoped to the agent |
-| `args_digest` | string | no | 64 lowercase hex; must equal the action's `args_digest` |
+| `args_digest` | string | no | 64 lowercase hex, computed by the agent; must equal the gateway's digest |
 
 | Code | Body |
 |---|---|
@@ -81,7 +83,8 @@ gateway refuses to start with the flag and no token). Unregistered tools behave 
 Execution record: `{"action_id", "state", "idempotency_key", "started", "finished", "result", "error",
 "args_digest", "policy_digest"}`. `state` is `running`, `succeeded`, `failed` (definitely not done: 4xx,
 connection refused, or a startup lookup found nothing) or `uncertain` (timeout, 5xx, crash; the gateway never
-retries). `result` is redacted with the policy's `redact_fields`.
+retries). `result` is redacted with the policy's `redact_fields`. `args_digest` is present only for the owning
+agent.
 
 **`GET /v1/actions/{id}/execution`**: owner agent or reviewer+; `200` execution record, `404` if the action
 is not visible or has no execution.
@@ -99,7 +102,8 @@ transition also publishes an `action` event on `/v1/events`.
 then `POST`s `/execute` with a fresh `uuid4().hex` key and the local `args_digest`. A network error on that
 `POST` is retried once with the same key. While `running` it polls `/execution` every `poll_seconds` up to
 `max_wait`. Returns `result` on `succeeded`; otherwise raises `Blocked` with status `execution-failed`,
-`execution-uncertain` or `execution-timeout`.
+`execution-uncertain` or `execution-timeout`. If the retry also fails at the network level the status is
+`execution-uncertain` (the gateway may have run it; check `GET /v1/actions/{id}/execution`).
 
 ## 1. Conventions
 
