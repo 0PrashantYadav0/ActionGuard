@@ -123,6 +123,11 @@ class Store:
                 if col not in cols:
                     self.db.execute(f"ALTER TABLE audit ADD COLUMN {col} {kind}")
             self.db.commit()
+            keyed = self.db.execute("SELECT 1 FROM audit WHERE v=2 LIMIT 1").fetchone()
+        if keyed and self.key_id is None:  # a legacy record after them would read as a downgrade attack forever
+            self.db.close()
+            raise ValueError(f"audit ledger {path} holds HMAC-authenticated records but no audit key was given: "
+                             "start with --audit-key-file (restore the key file if it is missing)")
 
     def close(self):
         with self.lock:

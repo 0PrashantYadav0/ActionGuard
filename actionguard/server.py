@@ -585,6 +585,7 @@ def main(argv=None):
     key_file = a.audit_key_file or (f"{a.db}.auditkey" if a.demo else None)
     try:
         if key_file and not a.audit_key_file and not os.path.exists(key_file):
+            Store(a.db).close()  # refuses a ledger with authenticated records: a new key would fail them all
             gen_key(key_file)
         audit_keys = load_keys(key_file) if key_file else None
     except (OSError, ValueError) as e:
@@ -593,6 +594,8 @@ def main(argv=None):
         gw = Gateway(policy, a.db, principals, principals_path=a.principals, registry=registry, audit_keys=audit_keys)
     except PolicyError as e:
         sys.exit(f"Invalid policy {policy}: {e}")
+    except ValueError as e:  # e.g. a keyed ledger started without its key
+        sys.exit(str(e))
     httpd = serve(gw, a.host, a.port)
     sys.stdout.reconfigure(line_buffering=True)
     print(f"ActionGuard gateway  ->  http://{a.host}:{a.port}/")

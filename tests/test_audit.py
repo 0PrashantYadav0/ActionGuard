@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from actionguard import audit
+from actionguard import audit, server
 from actionguard.executor import canonical, digest
 from actionguard.store import GENESIS, Store, _hash
 from test_hardening import TempGateway
@@ -226,6 +226,30 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(v["ok"], v)
         self.assertEqual((v["checked"], v["authenticated"], v["legacy"]), (5, 2, 3))
         self.assertIn("2 records authenticated with HMAC; 3 legacy records only hash-chained", v["guarantee"])
+
+    def test_keyless_reopen_of_a_keyed_ledger_is_refused(self):
+        s = Store(self.db, audit_keys=K1)
+        s.log_event("policy_reloaded", {"by": "root"})
+        s.close()
+        with self.assertRaisesRegex(ValueError, "holds HMAC-authenticated records but no audit key"):
+            Store(self.db)
+        s = self.store(K1)  # nothing was written in between: the ledger still verifies
+        s.log_event("policy_reloaded", {"by": "root"})
+        self.assertTrue(s.verify_chain()["ok"])
+
+    def test_demo_refuses_a_new_key_for_a_keyed_ledger(self):
+        key = f"{self.db}.auditkey"
+        audit.gen_key(key)
+        s = Store(self.db, audit_keys=audit.load_keys(key))
+        s.log_event("policy_reloaded", {"by": "root"})
+        s.close()
+        os.remove(key)
+        umask = os.umask(0o022)  # main() sets a private umask; keep it from leaking into other tests
+        self.addCleanup(os.umask, umask)
+        with self.assertRaises(SystemExit) as cm:
+            server.main(["--demo", "--db", self.db, "--port", "0"])
+        self.assertIn("holds HMAC-authenticated records", str(cm.exception.code))
+        self.assertFalse(os.path.exists(key))  # no fresh key was generated
 
     def test_checkpoint_needs_a_key(self):
         with self.assertRaisesRegex(Exception, "audit key not configured"):

@@ -70,7 +70,10 @@ def main(argv=None):
                 checkpoint = json.load(f)
     except (OSError, ValueError) as e:
         sys.exit(str(e))
-    store = Store(a.db, audit_keys=keys)
+    try:
+        store = Store(a.db, audit_keys=keys)
+    except ValueError as e:  # a keyed ledger needs its key even to be verified
+        sys.exit(str(e))
     try:
         if a.cmd == "checkpoint":
             print(json.dumps(store.checkpoint()))

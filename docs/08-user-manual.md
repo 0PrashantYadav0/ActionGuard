@@ -77,6 +77,7 @@ python3 -m actionguard --principals principals.json --audit-key-file /etc/action
 ```
 - **Key access:** only the user the gateway runs as may read the file (it is created 0600). Anyone who can read it can forge audit records; the key never goes into the database, a response or a log line.
 - **Rotation:** run `--gen-audit-key` on the same file, then restart the gateway. It adds `k2` (then `k3`, ...) as the current key and keeps the old ones, which verification still needs. Never delete an old key while records signed with it exist.
+- **Lost key:** once a ledger holds authenticated records, the gateway (and `--demo`) refuses to start without its key rather than write unauthenticated records or a new key that would make every old record fail verification. Restore the key file from backup.
 - **Legacy databases:** a database from before audit keys keeps its old records as `legacy` (hash-chained only); new records are authenticated. Verification reports both counts.
 
 **Checkpoints (external retention).** HMAC stops a database-only attacker from editing or forging records, but not from deleting the newest ones. Export a checkpoint **at least daily and after every review session**, and store it where the gateway host cannot rewrite it: a separate git repository, a WORM (object-lock) bucket, or a printed and signed copy.
