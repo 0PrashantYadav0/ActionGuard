@@ -9,3 +9,5 @@ dist/
 .claude/worktrees/
 *.payloads
 *.payloads-journal
+*.auditkey
+*.auditkey.tmp

@@ -3,7 +3,7 @@
 AI agents now run shell commands, query databases, send email and move money. ActionGuard sits
 between the agent and its tools. Before any tool runs, the agent asks the gateway, and the gateway
 **allows** it, **denies** it, or **holds it for a human**, based on a declarative policy and a risk
-score. Every decision goes into a tamper-evident (hash-chained) audit log.
+score. Every decision goes into a tamper-evident (HMAC-authenticated, hash-chained) audit log.
 
 ```
  AI agent ──tool call──▶ ActionGuard SDK ──▶ Gateway ──▶ Policy engine ─┬─ allow  → tool runs
@@ -102,12 +102,21 @@ receipt = guard.execute("transfer_funds", amount=250, to_account="ACME-VENDOR-00
 `guard.execute` checks, waits for approval if needed, then asks the gateway to run the approved
 snapshot once (idempotency key) and returns the service's result, or raises `Blocked`.
 
+### Audit keys and checkpoints
+
+Audit records are HMAC-authenticated with a key kept outside the database (`--demo` creates
+`actionguard.db.auditkey`; otherwise `python -m actionguard --gen-audit-key PATH` and `--audit-key-file PATH`).
+Export a checkpoint (`GET /v1/audit/checkpoint` or `python -m actionguard.audit checkpoint ...`) at least daily
+to storage the gateway host cannot rewrite; `python -m actionguard.audit verify --checkpoint FILE` then detects
+deleted or rewritten records up to it. See the user manual §2.
+
 ## Repository layout
 
 | Path | What it is |
 |------|------------|
 | `actionguard/engine.py` | Policy validation, rule matching, risk scoring, rate limit, kill switch |
-| `actionguard/store.py` | SQLite action store, settings (lockdown), hash-chained audit ledger |
+| `actionguard/store.py` | SQLite action store, settings (lockdown), HMAC-authenticated hash-chained audit ledger, verification |
+| `actionguard/audit.py` | Audit key files (create, rotate) and the offline `checkpoint` / `verify` CLI |
 | `actionguard/server.py` | HTTP API, credentials and roles, browser sessions, server-sent events, expiry worker |
 | `actionguard/sdk.py` | Client SDK (`Guard`, `@protect`, `Guard.execute`, `Blocked`) |
 | `actionguard/executor.py` | Registry of gateway-executed tools, argument schemas, payment adapter |
@@ -137,6 +146,8 @@ snapshot once (idempotency key) and returns the service's result, or raises `Blo
 | POST | `/v1/policy/reload` | admin | Hot-reload the policy file (the old one is kept if the new one is invalid) |
 | POST | `/v1/principals/reload` | admin | Reload credentials (revocation) |
 | GET | `/v1/stats`, `/v1/policy`, `/v1/audit/verify`, `/v1/events` | reviewer | Dashboard data |
+| POST | `/v1/audit/verify` | reviewer | Verify the ledger against a retained checkpoint (`{"checkpoint": {...}}`) |
+| GET | `/v1/audit/checkpoint` | admin | MAC'd checkpoint (`seq`, `head`) to store off the host |
 | POST | `/v1/session`, `/v1/session/logout` | — | Dashboard sign-in with a reviewer/admin token → HttpOnly cookie |
 | GET | `/v1/health` | — | Liveness |
 

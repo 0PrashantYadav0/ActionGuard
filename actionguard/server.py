@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .audit import gen_key, load_keys
 from .engine import Engine, Policy, PolicyError
 from .executor import ExecutionFailed, canonical, digest, payment_tool, validate
 from .redact import redact
@@ -96,13 +97,13 @@ class Gateway:
     """Everything the HTTP layer needs, kept separate so tests can drive it directly."""
 
     def __init__(self, policy_path, db_path, principals, principals_path=None, expiry_interval=1.0,
-                 registry=None, exec_window=300.0):
+                 registry=None, exec_window=300.0, audit_keys=None):
         self.policy_path = policy_path
         self.registry = registry or {}  # tool name -> executor.Tool the gateway runs itself
         self.exec_window = exec_window  # seconds an authorization stays executable
         self.principals_path = principals_path
         self.engine = Engine(Policy.load(policy_path))
-        self.store = Store(db_path)
+        self.store = Store(db_path, audit_keys)
         self.store.backfill_deadlines(self.engine.policy.approval_timeout)
         self.engine.lockdown = self.store.lockdown()  # a kill switch survives restarts
         self.principals = principals
@@ -386,6 +387,13 @@ def make_handler(gw):
                 return self._send(200, {**gw.engine.policy.raw, "digest": gw.engine.policy.digest})
             if path == "/v1/audit/verify":
                 return self._send(200, gw.store.verify_chain())
+            if path == "/v1/audit/checkpoint":
+                if not self._require(who, "admin"):
+                    return
+                try:
+                    return self._send(200, gw.store.checkpoint())
+                except Refused as e:
+                    return self._send(e.code, {"error": str(e)})
             if path == "/v1/events":
                 return self._stream()
             self._send(404, {"error": "not found"})
@@ -457,6 +465,11 @@ def make_handler(gw):
                 action = gw.resolve(int(m[1]), m[2] == "approve", who[0])
                 return self._send(200, action) if action else \
                     self._send(409, {"error": "not pending: already decided, expired, revoked, or lockdown is on"})
+
+            if path == "/v1/audit/verify":  # against a checkpoint the caller kept outside this host
+                if not self._require(who, "reviewer"):
+                    return
+                return self._send(200, gw.store.verify_chain(checkpoint=body.get("checkpoint")))
 
             # Everything below changes what agents may do: admin only.
             if not self._require(who, "admin"):
@@ -540,6 +553,9 @@ def main(argv=None):
     ap.add_argument("--principals", help="JSON file of agent/reviewer/admin credentials (token hashes)")
     ap.add_argument("--demo", action="store_true", help="use the demo policy and PUBLIC demo credentials")
     ap.add_argument("--db", default="actionguard.db")
+    ap.add_argument("--audit-key-file", metavar="PATH",
+                    help="HMAC keys for the audit ledger (default with --demo: <db>.auditkey, created if missing)")
+    ap.add_argument("--gen-audit-key", metavar="PATH", help="create or rotate an audit key file, then exit")
     ap.add_argument("--hash-token", metavar="TOKEN", help="print the SHA-256 to put in a principals file, then exit")
     ap.add_argument("--payment-service", metavar="URL",
                     help="execute transfer_funds through this payments service (token: ACTIONGUARD_PAYMENT_TOKEN)")
@@ -547,6 +563,9 @@ def main(argv=None):
 
     if a.hash_token:
         return print(token_hash(a.hash_token))
+    if a.gen_audit_key:
+        os.umask(0o077)
+        return print(f"audit key {gen_key(a.gen_audit_key)} is now current in {a.gen_audit_key}")
     if a.principals:
         principals = Principals.load(a.principals)
     elif a.demo:
@@ -563,8 +582,15 @@ def main(argv=None):
         registry[tool.name] = tool
     policy = a.policy or str(DEMO_POLICY if a.demo else DEFAULT_POLICY)
     os.umask(0o077)  # db, payload store and SQLite journals are private to the gateway user
+    key_file = a.audit_key_file or (f"{a.db}.auditkey" if a.demo else None)
     try:
-        gw = Gateway(policy, a.db, principals, principals_path=a.principals, registry=registry)
+        if key_file and not a.audit_key_file and not os.path.exists(key_file):
+            gen_key(key_file)
+        audit_keys = load_keys(key_file) if key_file else None
+    except (OSError, ValueError) as e:
+        sys.exit(f"Audit key file: {e}")
+    try:
+        gw = Gateway(policy, a.db, principals, principals_path=a.principals, registry=registry, audit_keys=audit_keys)
     except PolicyError as e:
         sys.exit(f"Invalid policy {policy}: {e}")
     httpd = serve(gw, a.host, a.port)
@@ -572,6 +598,11 @@ def main(argv=None):
     print(f"ActionGuard gateway  ->  http://{a.host}:{a.port}/")
     print(f"policy: {gw.engine.policy.name} ({len(gw.engine.policy.rules)} rules, "
           f"digest {gw.engine.policy.digest[:12]})   db: {a.db}   lockdown: {gw.engine.lockdown}")
+    if audit_keys:
+        print(f"audit: HMAC-authenticated records, key {audit_keys['current']} from {key_file}")
+    else:
+        print("WARNING: no --audit-key-file: new audit records are only hash-chained (legacy v1), so anyone "
+              "who can write the database can rewrite them undetected.", file=sys.stderr)
     if registry:
         print(f"gateway-owned execution: {', '.join(registry)} -> {a.payment_service}")
     if a.demo and not a.principals:

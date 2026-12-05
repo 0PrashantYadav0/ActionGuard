@@ -140,7 +140,7 @@
     <section>
       <h2>Audit ledger</h2>
       <div class="audit">
-        <div style="color:var(--muted);font-size:13px">Every decision is SHA-256 hash-chained to the one before it. Editing any past entry breaks the chain.</div>
+        <div style="color:var(--muted);font-size:13px">Every decision is chained to the one before it and authenticated with an HMAC key kept outside the database. Editing any past entry breaks the chain.</div>
         <div style="margin-top:10px"><button id="verify">Verify audit chain</button></div>
         <div class="verdict" id="verdict" aria-live="polite"></div>
       </div>
@@ -270,9 +270,13 @@ $("kill").onclick = () => api("/v1/lockdown", { enabled: !lockdown }).catch(err 
 $("verify").onclick = async () => {
   const v = await api("/v1/audit/verify").catch(err => (toast(err.message), null));
   if (!v) return;
-  $("verdict").innerHTML = v.ok
-    ? `<span style="color:var(--allow)">✔ Chain intact</span> — ${v.checked} entries<br><span style="color:var(--muted)">head ${esc(v.head.slice(0, 24))}…</span>`
-    : `<span style="color:var(--deny)">✖ TAMPERING DETECTED</span> at entry #${v.broken_at}<br><span style="color:var(--muted)">${v.checked} entries verified before the break</span>`;
+  const counts = `${v.authenticated} authenticated · ${v.legacy} legacy`;
+  $("verdict").innerHTML = (v.ok
+    ? `<span style="color:var(--allow)">✔ Chain intact</span> — ${v.checked} entries (${counts})<br><span style="color:var(--muted)">head ${esc(v.head.slice(0, 24))}…</span>`
+    : v.broken_at
+    ? `<span style="color:var(--deny)">✖ TAMPERING DETECTED</span> at entry #${v.broken_at}<br><span style="color:var(--muted)">${v.checked} entries verified before the break (${counts})</span>`
+    : `<span style="color:var(--deny)">✖ VERIFICATION FAILED</span> — ${esc(v.reason)}`)
+    + `<br><span style="color:var(--muted)">${esc(v.guarantee)}</span>`;
 };
 
 async function loadPolicy() {

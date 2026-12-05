@@ -16,6 +16,8 @@ Every request except `GET /`, `GET /v1/health` and `POST /v1/session` needs a cr
 | `GET /v1/actions/{id}` | own actions (others: 404) | any | any |
 | `GET /v1/actions?status=&limit=&before=&agent=` | own actions only | any | any |
 | `GET /v1/stats`, `/v1/policy`, `/v1/audit/verify`, `/v1/events` | 403 | yes | yes |
+| `POST /v1/audit/verify` (with a checkpoint) | 403 | yes | yes |
+| `GET /v1/audit/checkpoint` | 403 | 403 | yes |
 | `POST /v1/actions/{id}/approve` \| `/reject` | 403 | yes | yes |
 | `POST /v1/lockdown`, `/v1/policy/reload`, `/v1/principals/reload` | 403 | 403 | yes |
 | `GET /v1/me` | yes | yes | yes |
@@ -106,6 +108,42 @@ then `POST`s `/execute` with a fresh `uuid4().hex` key and the local `args_diges
 retry) or while polling a `running` execution also gives `execution-uncertain` (the gateway may have run it;
 check `GET /v1/actions/{id}/execution`). `guard.cancel()` stops the poll with status `cancelled`.
 
+### 0.8 Authenticated audit records and checkpoints (issue #11, after 1.1)
+
+**Key file**, kept outside SQLite, mode 0600, readable only by the gateway's user:
+`{"current": "k2", "keys": {"k1": "<64 hex>", "k2": "<64 hex>"}}`. `python -m actionguard --gen-audit-key PATH`
+creates it, or rotates it if it exists (adds `k<n+1>`, makes it current, keeps the old keys so older records
+still verify). Start the gateway with `--audit-key-file PATH`; `--demo` without that flag uses `<db>.auditkey`
+and creates it if missing. Without a key the gateway prints a warning and writes legacy records.
+
+**Record versions** (`audit.v`, `audit.key_id`): `v=1` (legacy) `hash = SHA-256(json[prev_hash, ts, action_id,
+event, data])`; `v=2` `hash = HMAC-SHA256(key[key_id], same payload)`. The `prev_hash` link is the same in both,
+so a ledger may start with v1 records and continue with v2 ones. Databases from before #11 gain the two
+columns on start; their records are v1. A v1 record after a v2 one is a downgrade and fails verification.
+
+**Checkpoint** (`GET /v1/audit/checkpoint`, admin; `400 {"error": "audit key not configured"}` without a key):
+`{"version": 2, "seq": 47, "head": "<hash of record 47>", "ts": 1796636087.49, "key_id": "k2", "mac": "<hex>"}`,
+`mac = HMAC-SHA256(key[key_id], json.dumps([seq, head, ts]))`. Store it where the gateway host cannot write
+(user manual §2). On an empty ledger `seq` is 0 and `head` is 64 zeros.
+
+**Verification** (`GET /v1/audit/verify`, or `POST /v1/audit/verify` with `{"checkpoint": {...}}`, reviewer)
+returns:
+
+| Field | Meaning |
+|---|---|
+| `ok` | `true` only if the chain, the checkpoint (when supplied) and the reconciliation all pass |
+| `checked`, `head`, `head_seq` | records verified, and the hash and `seq` of the last one verified |
+| `authenticated`, `legacy` | how many verified records are v2 (HMAC) and v1 (hash only) |
+| `broken_at`, `reason` | on a chain failure: the first bad `seq` and why (unknown key id, MAC or hash mismatch, broken link, downgrade); `reason` also names a checkpoint or reconciliation failure |
+| `checkpoint` | `not_supplied`; `ok` (the record at `seq` exists with hash `head`); `mismatch` (it is missing or different: records covered by the checkpoint were deleted or changed); `invalid` (bad MAC, unknown key, or malformed; `ok` is false) |
+| `reconciliation` | `{"ok", "mismatches": [{"action_id", "field": "status" \| "execution", "ledger", "table"}]}`: each action's audit events are replayed (`evaluated` → allowed/denied/pending, then `approved`/`rejected`/`expired`/`revoked`; `execution_started` → running, `execution_succeeded`/`failed`/`uncertain`, `execution_reconciled` → its `state`) and compared with `actions.status` and `executions.state` |
+| `guarantee` | one sentence stating what was proven and what was not, e.g. "2 records authenticated with HMAC; 3 legacy records only hash-chained, so anyone able to write the database could have rewritten them; no checkpoint supplied, so deletion of the newest records cannot be detected." |
+
+The response never carries audit data or keys. The same checks run offline:
+`python -m actionguard.audit checkpoint --db DB --audit-key-file K` prints a checkpoint, and
+`python -m actionguard.audit verify --db DB [--audit-key-file K] [--checkpoint FILE]` prints the result and
+exits 0 if `ok`, else 1.
+
 ## 1. Conventions
 
 - Base URL: `http://127.0.0.1:8700` (change with `--host` / `--port`).
@@ -170,6 +208,8 @@ Example (`read_file` of `.env` from demo scenario 2, as returned on submission; 
 | 11 | GET | `/v1/health` | none | 200 |
 | 12 | GET | `/v1/events` | none | 200 (stream) |
 | 13 | GET | `/` | none | 200 (HTML dashboard) |
+| 14 | POST | `/v1/audit/verify` | reviewer | 200 |
+| 15 | GET | `/v1/audit/checkpoint` | admin | 200, or 400 without an audit key |
 
 Any other `GET` path returns `404 {"error":"not found"}`. Any other `POST` path returns `401` without a valid admin token and `404` with one, because the admin check runs before the final route match.
 
@@ -281,10 +321,12 @@ Returns the active policy JSON exactly as loaded (`Policy.raw`).
 
 ### 2.9 `GET /v1/audit/verify`
 
-| Outcome | Body |
+| Outcome | Body (abridged; all fields in §0.8) |
 |---|---|
-| Intact | `{"ok": true, "checked": 47, "head": "3c0931...9671512"}` |
-| Broken | `{"ok": false, "broken_at": 6, "checked": 5}`: `broken_at` is the `seq` of the first bad record, and `checked` is the number of good records before it |
+| Intact | `{"ok": true, "checked": 47, "head": "3c0931...9671512", "authenticated": 47, "legacy": 0, "checkpoint": "not_supplied", "guarantee": "..."}` |
+| Broken | `{"ok": false, "broken_at": 6, "checked": 5, "reason": "record #6: MAC mismatch (record changed)", ...}`: `broken_at` is the `seq` of the first bad record, and `checked` is the number of good records before it |
+
+`POST /v1/audit/verify` with `{"checkpoint": {...}}` also checks the ledger against that checkpoint.
 
 ### 2.10 `GET /v1/health`
 `{"ok": true, "lockdown": false}`. The demo runner uses it to check that the gateway is up.

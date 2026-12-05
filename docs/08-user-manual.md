@@ -32,6 +32,7 @@ Expected output:
 ```text
 ActionGuard gateway  ->  http://127.0.0.1:8700/
 policy: acme-demo-v2 (21 rules, digest 2d71d24020ca)   db: actionguard.db   lockdown: False
+audit: HMAC-authenticated records, key k1 from actionguard.db.auditkey
 DEMO MODE: public credentials. Dashboard login: demo-admin-token. Never expose this port.
 ```
 
@@ -48,6 +49,8 @@ Open the printed URL and sign in with `demo-admin-token` (or `demo-reviewer-toke
 | `--principals` | none | JSON file of credentials (see below) |
 | `--demo` | off | Demo policy and public demo credentials |
 | `--hash-token TOKEN` | | Print the SHA-256 of a token for the principals file, then exit |
+| `--audit-key-file PATH` | none (`<db>.auditkey` with `--demo`, created if missing) | HMAC keys for the audit ledger. Without one the gateway warns and writes unauthenticated records |
+| `--gen-audit-key PATH` | | Create an audit key file, or rotate the one at PATH, then exit |
 
 Real credentials go in a principals file. Only token hashes are stored:
 ```bash
@@ -65,6 +68,38 @@ python3 -m actionguard --principals principals.json
 ```
 Roles: an **agent** submits actions and reads only its own; a **reviewer** also reads everything and approves or rejects; an **admin** also locks down and reloads the policy and principals. To revoke a credential, delete its entry and `POST /v1/principals/reload`.
 
+### Audit keys and checkpoints
+
+Create a key once, outside the database directory if you can, and start the gateway with it:
+```bash
+python3 -m actionguard --gen-audit-key /etc/actionguard/audit.key     # mode 0600; prints the new key id
+python3 -m actionguard --principals principals.json --audit-key-file /etc/actionguard/audit.key
+```
+- **Key access:** only the user the gateway runs as may read the file (it is created 0600). Anyone who can read it can forge audit records; the key never goes into the database, a response or a log line.
+- **Rotation:** run `--gen-audit-key` on the same file, then restart the gateway. It adds `k2` (then `k3`, ...) as the current key and keeps the old ones, which verification still needs. Never delete an old key while records signed with it exist.
+- **Legacy databases:** a database from before audit keys keeps its old records as `legacy` (hash-chained only); new records are authenticated. Verification reports both counts.
+
+**Checkpoints (external retention).** HMAC stops a database-only attacker from editing or forging records, but not from deleting the newest ones. Export a checkpoint **at least daily and after every review session**, and store it where the gateway host cannot rewrite it: a separate git repository, a WORM (object-lock) bucket, or a printed and signed copy.
+```bash
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8700/v1/audit/checkpoint > cp-$(date +%F).json
+python3 -m actionguard.audit checkpoint --db actionguard.db --audit-key-file /etc/actionguard/audit.key  # offline
+```
+Verify against the newest retained checkpoint (exit code 0 = ok, 1 = failed):
+```bash
+python3 -m actionguard.audit verify --db actionguard.db --audit-key-file /etc/actionguard/audit.key --checkpoint cp-2026-12-07.json
+```
+or `POST /v1/audit/verify` with `{"checkpoint": <the file's JSON>}` as a reviewer. Read the result's `guarantee` sentence first. The statuses mean:
+
+| Field | Value | Meaning |
+|---|---|---|
+| `checkpoint` | `ok` | every record up to the checkpoint is present and unchanged; later records are not covered |
+| | `mismatch` | records covered by the checkpoint are missing or changed: treat the ledger as tampered |
+| | `invalid` | the checkpoint's MAC does not verify (edited, damaged, or its key is missing from the key file) |
+| | `not_supplied` | no checkpoint: deletion of the newest records cannot be detected |
+| `reconciliation.ok` | `false` | an action's status or an execution's state differs from what its audit events say (`mismatches` lists them) |
+| `legacy` | > 0 | that many records are only hash-chained: someone with database write access could have rewritten them |
+| `reason` | | why `ok` is false: unknown key id (restore the old key), MAC mismatch (record edited or wrong key), downgrade, broken link |
+
 **Clean slate:** stop the gateway, run `rm actionguard.db`, start it again. An active lockdown is stored in the database, so it survives a restart; release it from the dashboard or delete the database.
 
 ## 3. Dashboard tour
@@ -77,7 +112,7 @@ Roles: an **agent** submits actions and reads only its own; a **reviewer** also 
 | **Stat tiles** | *Actions inspected* (total) · *Allowed / approved* (allowed + approved) · *Awaiting human* (pending) · *Blocked* (denied + rejected + expired) · *Agents seen* (distinct agent names) |
 | **Live action feed** | One row per action: `#`, time, agent, tool, arguments, a risk bar (green < 50, amber 50–89, red ≥ 90) and a status pill. New rows arrive through SSE without a refresh. On page load the 200 most recent actions are shown |
 | **Awaiting approval** | A card per pending action: `#id · agent → tool`, arguments, the descriptions of the rules that caused the hold, and **Approve** / **Reject** buttons. Decisions from the dashboard are recorded with `decided_by = "dashboard"` |
-| **Audit ledger** | **Verify audit chain** button. It shows "✔ Chain intact — N entries" with the head hash, or "✖ TAMPERING DETECTED at entry #N" |
+| **Audit ledger** | **Verify audit chain** button. It shows "✔ Chain intact — N entries" with the authenticated/legacy counts and the head hash, or "✖ TAMPERING DETECTED at entry #N" (or "✖ VERIFICATION FAILED" with the reason when only the action rows disagree with the ledger), followed by the guarantee sentence |
 | **Active policy** | All rules with their effect and description |
 
 Click (or press Enter on) any feed row to expand it. The expanded view shows the engine verdict, every matched rule with its effect, risk contribution and description, who decided it, and the full argument JSON:
@@ -139,7 +174,7 @@ Then click **Verify audit chain**. On a fresh database this reports `TAMPERING D
 | **3:45–4:45** | Enter → **Scenario 4**. **Approve** the 25000 payment, **Reject** the external email | "Not everything is black and white. A 250 payment goes through. 25000 waits for a person, and the agent is blocked mid-call until I decide. I approve it and the agent continues. An email of the customer list to an outside domain: I reject it. If nobody answers within 120 seconds, it expires and fails closed." |
 | **4:45–5:15** | Enter → **Scenario 5** | "A buggy agent loops. After 20 calls in 10 seconds the rate limit cuts it off. This is OWASP LLM10, Unbounded Consumption." |
 | **5:15–6:00** | Enter → **Scenario 6**. Watch the red banner appear and disappear. Optionally click **Kill switch** yourself, run `python3 demo/run_demo.py --scenario 1` to show even `git status` denied, then click **Release lockdown** | "Security sees something odd and freezes every agent with one switch. Only an admin credential can do this. Each agent has its own credential with the agent role, so it can't approve itself or lift the lockdown. Engaging lockdown also revokes every pending approval, and the lockdown survives a restart." |
-| **6:00–7:15** | **Tamper moment.** Click **Verify audit chain** → "Chain intact — N entries". Terminal: `python3 demo/tamper.py`. Click **Verify audit chain** again → "TAMPERING DETECTED at entry #6" | "Every decision is in an append-only log where each record contains the SHA-256 of the previous one. Now I play a malicious insider: I open the database directly and change the SSH-key denial to allow. Verify again: the chain breaks at exactly that entry. The edit can't be hidden without recomputing every later hash, and anchoring the head hash externally closes that gap too." |
+| **6:00–7:15** | **Tamper moment.** Click **Verify audit chain** → "Chain intact — N entries". Terminal: `python3 demo/tamper.py`. Click **Verify audit chain** again → "TAMPERING DETECTED at entry #6" | "Every decision is in an append-only log where each record contains the SHA-256 of the previous one. Now I play a malicious insider: I open the database directly and change the SSH-key denial to allow. Verify again: the chain breaks at exactly that entry. Each record is also signed with an HMAC key the database doesn't hold, so recomputing the hashes doesn't hide the edit, and a checkpoint kept off this machine catches deleted records." |
 | **7:15–8:00** | Back to the stats tiles | "69 automated tests pass in CI on Python 3.10 to 3.13, there are no dependencies beyond Python, and the latency is sub-millisecond. Limitations: regexes can be evaded by obfuscation, which is why unknown commands go to review, and the SDK is cooperative, so the next step is putting tools behind the gateway. Thank you, happy to take questions." |
 
 ### 5.3 Fallback plan
@@ -263,7 +298,7 @@ An LLM judge is probabilistic, adds hundreds of milliseconds or more, costs mone
 The engine takes a median of 0.13 ms per evaluation with 20 rules. The full round trip from the SDK through HTTP, the engine, the SQLite insert and the audit hash takes a median of about 3 ms (p95 about 11 ms) on an Apple M1. An LLM step takes hundreds of milliseconds or more, so the overhead is negligible.
 
 **Q5. How does the hash chain prove integrity?**
-Each audit record stores `prev_hash` and `hash = SHA-256(JSON[prev_hash, ts, action_id, event, data])`. The first record links to 64 zeros. Verification recomputes every hash from the start. Changing any field of any record changes its hash and breaks the link to the next one, so verification reports the first broken `seq`. We demonstrated this live with `tamper.py`.
+Each audit record stores `prev_hash` and `hash = HMAC-SHA256(key, JSON[prev_hash, ts, action_id, event, data])`, with the key in a file outside the database (records from before a key was configured use plain SHA-256 and are reported as legacy). The first record links to 64 zeros. Verification recomputes every hash from the start. Changing any field of any record changes its hash and breaks the link to the next one, so verification reports the first broken `seq`; without the key an attacker cannot recompute it. Deleting the newest records is caught by comparing against a checkpoint kept off the host. We demonstrated this live with `tamper.py`.
 
 **Q6. Then can't an insider just recompute all the hashes?**
 Yes. An unkeyed chain shows that the log is internally consistent, not that it is the original. Deleting the newest records is also not detectable internally. The standard fix is to anchor the head hash externally: publish it periodically to a write-once store or transparency log, or use an HMAC key held outside the database. That is listed as future work.

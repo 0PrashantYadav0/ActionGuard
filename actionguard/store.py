@@ -5,6 +5,7 @@ under one re-entrant lock, and every state change commits in the same transactio
 audit event: if the audit write fails, the state change rolls back with it.
 """
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -35,7 +36,9 @@ CREATE TABLE IF NOT EXISTS audit (
     event      TEXT NOT NULL,
     data       TEXT NOT NULL,
     prev_hash  TEXT NOT NULL,
-    hash       TEXT NOT NULL
+    hash       TEXT NOT NULL,               -- v1: SHA-256 of the payload; v2: HMAC-SHA256 under key_id
+    v          INTEGER NOT NULL DEFAULT 1,
+    key_id     TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -61,6 +64,7 @@ CREATE TABLE IF NOT EXISTS p.payloads (   -- unredacted executable snapshots, in
 """
 GENESIS = "0" * 64
 FINAL = {"allow": "allowed", "deny": "denied", "review": "pending"}
+TRANSITIONS = ("approved", "rejected", "expired", "revoked")  # audit events named after the status they set
 STATUSES = ("allowed", "denied", "pending", "approved", "rejected", "expired", "revoked")
 EXECUTION = ("SELECT e.action_id, e.state, e.idem_key AS idempotency_key, e.started, e.finished, e.result, e.error, "
              "a.args_digest, a.policy_digest FROM executions e JOIN actions a ON a.id = e.action_id ")
@@ -75,13 +79,29 @@ class Refused(Exception):
         self.code = code
 
 
-def _hash(prev, ts, action_id, event, data):
-    payload = json.dumps([prev, ts, action_id, event, data], sort_keys=True)
-    return hashlib.sha256(payload.encode()).hexdigest()
+def _hash(prev, ts, action_id, event, data, key=None):
+    """v1 (key None): unkeyed SHA-256. v2: HMAC-SHA256 of the same canonical payload."""
+    payload = json.dumps([prev, ts, action_id, event, data], sort_keys=True).encode()
+    if key is None:
+        return hashlib.sha256(payload).hexdigest()
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+
+def _mac(key, value):
+    return hmac.new(key, json.dumps(value).encode(), hashlib.sha256).hexdigest()
+
+
+def _key_bytes(audit_keys):
+    """{key id: bytes} from a key file's contents ({"current": id, "keys": {id: hex}})."""
+    return {k: bytes.fromhex(v) for k, v in (audit_keys or {}).get("keys", {}).items()}
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, audit_keys=None):
+        self.keys = _key_bytes(audit_keys)
+        self.key_id = audit_keys["current"] if audit_keys else None  # new records: v2 under this key
+        if self.key_id is not None and self.key_id not in self.keys:
+            raise ValueError("the current audit key id is not in the key file")
         payloads = path if path == ":memory:" else f"{path}.payloads"
         if path != ":memory:":
             os.close(os.open(payloads, os.O_CREAT | os.O_WRONLY, 0o600))
@@ -98,6 +118,10 @@ class Store:
                               ("args_digest", "TEXT")):
                 if col not in cols:
                     self.db.execute(f"ALTER TABLE actions ADD COLUMN {col} {kind}")
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(audit)")}
+            for col, kind in (("v", "INTEGER NOT NULL DEFAULT 1"), ("key_id", "TEXT")):  # pre-#11 ledgers: all v1
+                if col not in cols:
+                    self.db.execute(f"ALTER TABLE audit ADD COLUMN {col} {kind}")
             self.db.commit()
 
     def close(self):
@@ -110,25 +134,47 @@ class Store:
         prev = row["hash"] if row else GENESIS
         ts = time.time()
         data = json.dumps(data, sort_keys=True)
+        h = _hash(prev, ts, action_id, event, data, self.keys[self.key_id] if self.key_id else None)
         self.db.execute(
-            "INSERT INTO audit (ts, action_id, event, data, prev_hash, hash) VALUES (?,?,?,?,?,?)",
-            (ts, action_id, event, data, prev, _hash(prev, ts, action_id, event, data)))
+            "INSERT INTO audit (ts, action_id, event, data, prev_hash, hash, v, key_id) VALUES (?,?,?,?,?,?,?,?)",
+            (ts, action_id, event, data, prev, h, 2 if self.key_id else 1, self.key_id))
 
     def log_event(self, event, data):
         with self.lock, self.db:
             self._append_audit(None, event, data)
 
-    def verify_chain(self):
-        prev = GENESIS
-        count = 0
-        with self.lock:
+    def verify_chain(self, keys=None, checkpoint=None):
+        """Check the chain (and each v2 record's HMAC), an optional trusted checkpoint, and that every
+        action row and execution row matches the state its audit events lead to."""
+        keys = self.keys if keys is None else _key_bytes(keys)
+        # ponytail: full scan in memory under the store lock; verify in pages from the last checkpoint at scale
+        with self.lock:  # one snapshot: ledger and tables are compared at the same moment
             rows = self.db.execute("SELECT * FROM audit ORDER BY seq").fetchall()
-        for r in rows:
-            if r["prev_hash"] != prev or r["hash"] != _hash(prev, r["ts"], r["action_id"], r["event"], r["data"]):
-                return {"ok": False, "broken_at": r["seq"], "checked": count}
-            prev = r["hash"]
-            count += 1
-        return {"ok": True, "checked": count, "head": prev}
+            status = dict(self.db.execute("SELECT id, status FROM actions").fetchall())
+            state = dict(self.db.execute("SELECT action_id, state FROM executions").fetchall())
+        out = _check_chain(rows, keys)
+        out["checkpoint"], cp_reason = _check_checkpoint(checkpoint, keys, rows)
+        mismatches = _reconcile(rows, status, state)
+        out["reconciliation"] = {"ok": not mismatches, "mismatches": mismatches}
+        reason = out.get("reason") or cp_reason or (
+            mismatches and f"{len(mismatches)} action or execution rows disagree with the ledger")
+        out["ok"] = not reason
+        if reason:
+            out["reason"] = reason
+        out["guarantee"] = _guarantee(out, checkpoint)
+        return out
+
+    def checkpoint(self):
+        """A MAC'd (seq, head, ts) to keep outside the gateway host: later verification detects deletion
+        or rewriting of every record up to seq."""
+        if not self.key_id:
+            raise Refused(400, "audit key not configured")
+        with self.lock:
+            r = self.db.execute("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
+        seq, head = (r["seq"], r["hash"]) if r else (0, GENESIS)
+        ts = time.time()
+        return {"version": 2, "seq": seq, "head": head, "ts": ts, "key_id": self.key_id,
+                "mac": _mac(self.keys[self.key_id], [seq, head, ts])}
 
     # --- settings (lockdown survives restarts) ------------------------------
     def lockdown(self):
@@ -324,3 +370,99 @@ def _row(r):
     d["reasons"] = json.loads(d["reasons"])
     del d["args_digest"]  # an unsalted hash of the unredacted arguments: owner's execution record only
     return d
+
+
+def _check_chain(rows, keys):
+    """Walk the ledger from genesis. Stops at the first record that fails, naming why."""
+    out = {"checked": 0, "head": GENESIS, "head_seq": 0, "authenticated": 0, "legacy": 0}
+    prev, keyed = GENESIS, False
+    for r in rows:
+        key, reason = None, None
+        if r["v"] == 2:
+            key = keys.get(r["key_id"])
+            if key is None:
+                reason = f"signed with unknown key id {r['key_id']!r}"
+        elif r["v"] != 1:
+            reason = f"unknown record version {r['v']!r}"
+        elif keyed:
+            reason = "legacy record after an authenticated one (downgrade)"
+        if not reason and r["prev_hash"] != prev:
+            reason = "not linked to the record before it (records deleted, inserted or reordered)"
+        if not reason and r["hash"] != _hash(prev, r["ts"], r["action_id"], r["event"], r["data"], key):
+            reason = "MAC mismatch (record changed)" if key is not None else "hash mismatch (record changed)"
+        if reason:
+            out.update(broken_at=r["seq"], reason=f"record #{r['seq']}: {reason}")
+            return out
+        prev, keyed = r["hash"], keyed or key is not None
+        out.update(checked=out["checked"] + 1, head=prev, head_seq=r["seq"])
+        out["authenticated" if key is not None else "legacy"] += 1
+    return out
+
+
+def _check_checkpoint(cp, keys, rows):
+    """(status, failure reason or None) for a checkpoint kept outside the gateway host."""
+    if cp is None:
+        return "not_supplied", None
+    try:  # untrusted input: anything malformed is simply not a valid checkpoint
+        valid = cp["version"] == 2 and hmac.compare_digest(
+            _mac(keys[cp["key_id"]], [cp["seq"], cp["head"], cp["ts"]]), cp["mac"])
+    except (KeyError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        return "invalid", "checkpoint MAC does not verify (forged, damaged, or its key was not supplied)"
+    hashes = {0: GENESIS, **{r["seq"]: r["hash"] for r in rows}}
+    if hashes.get(cp["seq"]) != cp["head"]:
+        return "mismatch", "records covered by the checkpoint are missing or changed"
+    return "ok", None
+
+
+def _data(r):
+    try:
+        d = json.loads(r["data"])
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _reconcile(rows, status, state):
+    """Replay each action's audit events and list every row whose stored state differs."""
+    led_status, led_state = {}, {}
+    for r in rows:
+        aid, ev = r["action_id"], r["event"]
+        if aid is None:
+            continue
+        if ev == "evaluated":
+            led_status[aid] = FINAL.get(_data(r).get("decision"))
+        elif ev in TRANSITIONS:
+            led_status[aid] = ev
+        elif ev == "execution_started":
+            led_state[aid] = "running"
+        elif ev == "execution_reconciled":
+            led_state[aid] = _data(r).get("state")
+        elif ev in ("execution_succeeded", "execution_failed", "execution_uncertain"):
+            led_state[aid] = ev[len("execution_"):]
+    out = []
+    for field, ledger, table in (("status", led_status, status), ("execution", led_state, state)):
+        for aid in {**ledger, **table}:
+            if ledger.get(aid) != table.get(aid):
+                out.append({"action_id": aid, "field": field, "ledger": ledger.get(aid), "table": table.get(aid)})
+    return out
+
+
+def _guarantee(v, cp):
+    """One plain sentence on what this verification does and does not prove."""
+    parts = [f"{v['authenticated']:,} records authenticated with HMAC"]
+    if v["legacy"]:
+        parts.append(f"{v['legacy']:,} legacy records only hash-chained, so anyone able to write the database "
+                     "could have rewritten them")
+    if "broken_at" in v:
+        parts.append(f"verification failed at record #{v['broken_at']}, so it and every later record are untrusted")
+    parts.append(f"the checkpoint at record #{cp['seq']} matches, so deletion of later records cannot be detected"
+                 if v["checkpoint"] == "ok" else {
+                     "not_supplied": "no checkpoint supplied, so deletion of the newest records cannot be detected",
+                     "mismatch": "records covered by the checkpoint are missing or changed",
+                     "invalid": "the checkpoint is not valid, so deletion of the newest records cannot be ruled out",
+                 }[v["checkpoint"]])
+    if n := len(v["reconciliation"]["mismatches"]):
+        parts.append(f"{n:,} action or execution rows disagree with the ledger")
+    return "; ".join(parts) + "."
