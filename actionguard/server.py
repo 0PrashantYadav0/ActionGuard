@@ -1,5 +1,6 @@
 """ActionGuard gateway: HTTP API + live event stream + dashboard. Stdlib only."""
 import argparse
+import collections
 import hashlib
 import json
 import os
@@ -49,7 +50,9 @@ def _no_constants(c):
     raise ValueError(f"non-finite number {c} is not allowed")
 ROLES = {"agent": 0, "reviewer": 1, "admin": 2}
 SESSION_TTL = 8 * 3600
-SUBSCRIBER_QUEUE = 1000
+SUBSCRIBER_QUEUE = 1000  # events a stream may fall behind before it is dropped
+MAX_SUBSCRIBERS = 50  # ponytail: one thread per open stream; an async server if hundreds of dashboards watch
+EVENT_BUFFER = 2000  # recent events kept for reconnect replay
 DEMO_AGENTS = ("devops-bot", "research-bot", "finance-bot", "loop-bot", "claude-agent", "eval-bot")
 
 
@@ -111,6 +114,10 @@ class Gateway:
         self.session_lock = threading.Lock()  # principals swap and session creation never interleave
         self.subscribers = []
         self.sub_lock = threading.Lock()
+        self.events = collections.deque(maxlen=EVENT_BUFFER)  # (id, json) for replay
+        # Ids start at the clock in microseconds so a cursor from before a restart is never mistaken for one of
+        # this run's events: it is older than the buffer and gets a resync.
+        self.event_id = time.time_ns() // 1000
         self.lock = threading.Lock()  # submit, execution admission, lockdown and policy swaps never interleave
         self._recover_executions()
         self._stop = threading.Event()
@@ -124,10 +131,13 @@ class Gateway:
 
     def publish(self, kind, data):
         msg = json.dumps({"type": kind, "data": data})
-        with self.sub_lock:
+        with self.sub_lock:  # one order for ids, buffer and every queue
+            self.event_id += 1
+            event = (self.event_id, msg)
+            self.events.append(event)
             for q in list(self.subscribers):
                 try:
-                    q.put_nowait(msg)
+                    q.put_nowait(event)
                 except queue.Full:  # a slow dashboard is dropped, never allowed to block agents
                     self.subscribers.remove(q)
 
@@ -378,11 +388,17 @@ def make_handler(gw):
                 except ValueError:
                     return self._send(400, {"error": "limit must be 1-1000 and before a valid id"})
                 agent = who[0] if who[1] == "agent" else qs.get("agent", [None])[0]
-                return self._send(200, gw.store.list(limit=limit, status=status, agent=agent, before=before))
+                # read before the query: whatever happens during it is replayed after it. Agents cannot stream, and
+                # the gateway-wide counter would tell them how busy everyone else is.
+                cursor = [] if who[1] == "agent" else [("X-Event-Cursor", str(gw.event_id))]
+                return self._send(200, gw.store.list(limit=limit, status=status, agent=agent, before=before),
+                                  headers=cursor)
             if not self._require(who, "reviewer"):
                 return
             if path == "/v1/stats":
-                return self._send(200, {**gw.store.stats(), "lockdown": gw.engine.lockdown})
+                cursor = gw.event_id
+                return self._send(200, {**gw.store.stats(), "lockdown": gw.engine.lockdown},
+                                  headers=[("X-Event-Cursor", str(cursor))])
             if path == "/v1/policy":
                 return self._send(200, {**gw.engine.policy.raw, "digest": gw.engine.policy.digest})
             if path == "/v1/audit/verify":
@@ -395,7 +411,7 @@ def make_handler(gw):
                 except Refused as e:
                     return self._send(e.code, {"error": str(e)})
             if path == "/v1/events":
-                return self._stream()
+                return self._stream(self.headers.get("Last-Event-ID") or qs.get("since", [None])[0])
             self._send(404, {"error": "not found"})
 
         def do_POST(self):
@@ -506,30 +522,52 @@ def make_handler(gw):
                 return self._send(200, {"principals": len(gw.principals.by_hash)})
             self._send(404, {"error": "not found"})
 
-        def _stream(self):
+        def _stream(self, since):
+            """Replay buffered events after `since`, then live ones, with no gap or duplicate between them."""
+            try:
+                since = int(since) if since is not None else None
+            except ValueError:
+                return self._send(400, {"error": "Last-Event-ID and since must be an event id"})
             q = queue.Queue(maxsize=SUBSCRIBER_QUEUE)
-            with gw.sub_lock:
-                gw.subscribers.append(q)
+            with gw.sub_lock:  # the replay slice and the live queue start at the same event
+                if len(gw.subscribers) >= MAX_SUBSCRIBERS:
+                    q = None
+                else:
+                    gw.subscribers.append(q)
+                    oldest = gw.events[0][0] if gw.events else gw.event_id + 1
+                    if since is None:
+                        backlog = []
+                    elif since > gw.event_id or since < oldest - 1:  # from another run, or older than the buffer
+                        backlog = [(gw.event_id, '{"type": "resync"}')]
+                    else:
+                        backlog = [e for e in gw.events if e[0] > since]
+            if q is None:
+                return self._send(503, {"error": f"too many live streams (limit {MAX_SUBSCRIBERS})"})
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
+            self.connection.settimeout(60)  # a client that stops reading cannot hold this thread forever
+            backlog = collections.deque(backlog)
             try:
                 while True:
-                    try:
-                        msg = q.get(timeout=15)
-                    except queue.Empty:
-                        msg = None
+                    if backlog:
+                        event = backlog.popleft()
+                    else:
+                        try:
+                            event = q.get(timeout=15)
+                        except queue.Empty:
+                            event = None
                     who = self._principal()  # logout, expiry or revocation ends an open stream before it sends more
                     if not who or ROLES[who[1]] < ROLES["reviewer"]:
                         return
-                    self.wfile.write(f"data: {msg}\n\n".encode() if msg else b": keepalive\n\n")
+                    self.wfile.write(f"id: {event[0]}\ndata: {event[1]}\n\n".encode() if event else b": keepalive\n\n")
                     self.wfile.flush()
                     with gw.sub_lock:
                         dropped = q not in gw.subscribers
-                    if dropped and q.empty():  # too slow: close; the browser reconnects and reloads a snapshot
+                    if dropped and q.empty() and not backlog:  # too slow: close; the browser resumes from its last id
                         return
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:  # client went away, or stopped reading for a minute
                 pass
             finally:
                 with gw.sub_lock:

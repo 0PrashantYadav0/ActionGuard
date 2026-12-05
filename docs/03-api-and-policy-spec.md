@@ -144,6 +144,33 @@ The response never carries audit data or keys. The same checks run offline:
 `python -m actionguard.audit verify --db DB [--audit-key-file K] [--checkpoint FILE]` prints the result and
 exits 0 if `ok`, else 1.
 
+### 0.9 Ordered, resumable live events (issue #12, after 1.1)
+
+- **Event ids.** Every SSE message now has an `id:` line (§3). Ids strictly increase. They start at the
+  gateway's start time in microseconds, so an id from before a restart is never mistaken for a current one.
+  The last 2,000 events (`EVENT_BUFFER`) are kept in memory for replay.
+- **Snapshot cursor.** `GET /v1/actions` (reviewers and admins) and `GET /v1/stats` return the header
+  `X-Event-Cursor: <id>`, the latest event id read *before* the query runs. Everything that happens during or
+  after the query has a larger id. The response body is unchanged: `/v1/actions` is still a JSON array.
+- **Resume.** `GET /v1/events?since=<id>`, or the `Last-Event-ID` header (the header wins; browsers send it
+  on their own reconnects), first replays every buffered event with a larger id, then continues live. The
+  replay and the live queue start from the same point, so no event is lost or repeated between them. Each
+  replayed event is checked like a live one: the caller's credential is re-checked before every send, and
+  the events carry the same redacted action records (never `args_digest` or credentials). A non-integer
+  cursor gives `400`.
+- **Resync.** If the cursor is older than the buffer (`< oldest buffered id − 1`) or newer than the latest id
+  (for example from before a restart), the first message is `id: <latest>` + `data: {"type": "resync"}`.
+  The client must reload its snapshot and reconnect from the new cursor.
+- **Bounded resources.** Each stream has a queue of 1,000 events (`SUBSCRIBER_QUEUE`). A stream that falls
+  that far behind is dropped without blocking the agent that triggered the event. The server sends what was
+  already queued, then closes the stream, and the client resumes with `Last-Event-ID`. A client that stops
+  reading for 60 s is disconnected. At most 50 streams (`MAX_SUBSCRIBERS`) are open at once; the next
+  `GET /v1/events` gets `503 {"error": "too many live streams (limit 50)"}`.
+- **Client protocol** (what the dashboard does): load `/v1/actions` and keep its `X-Event-Cursor`; load every
+  pending action with `status=pending&limit=200`, then `before=<lowest id>` until a page is shorter than 200;
+  then open `EventSource("/v1/events?since=<cursor>")`. Apply events idempotently: a decided action never
+  goes back to `pending`, and an execution only moves `running` → `uncertain` → `succeeded`/`failed`.
+
 ## 1. Conventions
 
 - Base URL: `http://127.0.0.1:8700` (change with `--host` / `--port`).
@@ -251,10 +278,11 @@ curl -s http://127.0.0.1:8700/v1/actions/7
 ```
 
 ### 2.3 `GET /v1/actions`: list actions
-Optional query parameter `status` (one of the six statuses). Returns a JSON array of action records, **newest first, at most 200**. An unrecognised status returns `[]`.
+Optional query parameters: `status` (one of the statuses; anything else is `400`), `limit` (1–1000, default 200), `before` (only ids below it, for paging) and `agent` (reviewers only; agents always see only their own). Returns a JSON array of action records, **newest first**. For reviewers and admins the `X-Event-Cursor` header holds the latest event id read before the query (§0.9). To list every pending action, page with `before=<lowest id of the previous page>` until a page is shorter than `limit`.
 
 ```bash
-curl -s 'http://127.0.0.1:8700/v1/actions?status=pending'
+curl -s 'http://127.0.0.1:8700/v1/actions?status=pending&limit=200'
+curl -s 'http://127.0.0.1:8700/v1/actions?status=pending&limit=200&before=118'
 ```
 
 ### 2.4 `POST /v1/actions/{id}/approve` and `POST /v1/actions/{id}/reject`: human decision
@@ -314,7 +342,7 @@ Side effects: audit event `policy_reloaded` with `{"by", "policy"}`, and an SSE 
 {"total": 42, "allowed": 28, "denied": 11, "pending": 0, "approved": 1,
  "rejected": 2, "expired": 0, "avg_risk": 29.3, "agents": 4, "lockdown": false}
 ```
-(Real output after running all six demo scenarios with `--auto`.) `avg_risk` is the mean `risk` over all actions, rounded to one decimal. `agents` is the number of distinct agent names.
+(Real output after running all six demo scenarios with `--auto`.) Also returns the `X-Event-Cursor` header (§0.9). `avg_risk` is the mean `risk` over all actions, rounded to one decimal. `agents` is the number of distinct agent names.
 
 ### 2.8 `GET /v1/policy`
 Returns the active policy JSON exactly as loaded (`Policy.raw`).
@@ -332,23 +360,26 @@ Returns the active policy JSON exactly as loaded (`Policy.raw`).
 `{"ok": true, "lockdown": false}`. The demo runner uses it to check that the gateway is up.
 
 ### 2.11 `GET /v1/events`: server-sent events
-See §3.
+Reviewer or admin. Optional `?since=<event id>` or `Last-Event-ID` header to resume (§0.9). `503` when 50 streams are already open. See §3.
 
 ### 2.12 `GET /`
-Serves `actionguard/dashboard.html`. Open it as `/?token=<admin token>` so the page can send the admin header.
+Serves `actionguard/dashboard.html`. Sign in with a reviewer or admin token; the page then uses an HttpOnly session cookie (writes also send the `X-ActionGuard-CSRF` header).
 
 ---
 
 ## 3. SSE event format
 
-`Content-Type: text/event-stream`, `Cache-Control: no-cache`. Each message is a single `data:` line holding a JSON object with `type` and `data`, followed by a blank line. After 15 s with no message, the server sends a comment line `: keepalive` (and runs expiry).
+`Content-Type: text/event-stream`, `Cache-Control: no-cache`. Each message is an `id:` line with the event id, a single `data:` line holding a JSON object with `type` and `data`, and a blank line. Clients that read only `data:` lines keep working. After 15 s with no message, the server sends a comment line `: keepalive`.
 
 ```text
-data: {"type": "action", "data": {"id": 8, "agent": "research-bot", "tool": "http_request", "status": "denied", "risk": 100, ...}}
+id: 1796636087490001
+data: {"type": "action", "data": {"id": 8, "agent": "research-bot", "tool": "http_request", "status": "denied", "risk": 100, "execution": null, ...}}
 
+id: 1796636087490002
 data: {"type": "lockdown", "data": {"enabled": true}}
 
-data: {"type": "policy", "data": {"name": "acme-default-v1"}}
+id: 1796636087490003
+data: {"type": "policy", "data": {"name": "acme-default-v1", "digest": "..."}}
 
 : keepalive
 
@@ -356,14 +387,17 @@ data: {"type": "policy", "data": {"name": "acme-default-v1"}}
 
 | `type` | Emitted when | `data` |
 |---|---|---|
-| `action` | An action is submitted, approved, rejected or expired | Full action record |
+| `action` | An action is submitted, approved, rejected, expired or revoked, or its execution changes state | Full (redacted) action record |
 | `lockdown` | Kill switch toggled | `{"enabled": bool}` |
-| `policy` | Policy reloaded successfully | `{"name": str}` |
+| `policy` | Policy reloaded successfully | `{"name": str, "digest": str}` |
+| `resync` | Only as the first message, when the resume cursor is too old or unknown | none: reload the snapshot |
 
 Client example (browser):
 ```js
-const es = new EventSource("/v1/events");
-es.onmessage = e => { const m = JSON.parse(e.data); console.log(m.type, m.data); };
+const r = await fetch("/v1/actions");
+const snapshot = await r.json(), cursor = r.headers.get("X-Event-Cursor");
+const es = new EventSource(`/v1/events?since=${cursor}`);  // reconnects resend Last-Event-ID by themselves
+es.onmessage = e => { const m = JSON.parse(e.data); if (m.type === "resync") location.reload(); };
 ```
 
 ---

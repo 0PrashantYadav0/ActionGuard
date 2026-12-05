@@ -54,11 +54,17 @@
   .row.new { animation: flash 1.4s ease-out; }
   @keyframes flash { from { background: #20304a; } }
   .mono { font-family: var(--mono); font-size: 12.5px; }
-  .args { color: #b6c2cf; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .args { color: #b6c2cf; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pill { font: 600 11px var(--mono); padding: 3px 8px; border-radius: 6px; text-transform: uppercase; white-space: nowrap; }
   .s-allowed, .s-approved { background: rgba(46,204,113,.15); color: var(--allow); }
   .s-pending { background: rgba(245,176,65,.15); color: var(--review); }
   .s-denied, .s-rejected, .s-expired, .s-revoked { background: rgba(255,77,94,.15); color: var(--deny); }
+  .x-running { background: rgba(79,209,197,.15); color: var(--accent); }
+  .x-succeeded { background: rgba(46,204,113,.15); color: var(--allow); }
+  .x-uncertain { background: rgba(245,176,65,.15); color: var(--review); }
+  .x-failed { background: rgba(255,77,94,.15); color: var(--deny); }
+  .more { display: flex; gap: 8px; justify-content: center; padding: 10px; }
+  .more button[hidden] { display: none; }
   .risk { display: flex; align-items: center; gap: 8px; }
   .bar { width: 60px; height: 6px; background: #223; border-radius: 3px; overflow: hidden; }
   .bar i { display: block; height: 100%; }
@@ -125,10 +131,11 @@
     <h2>Live action feed <span id="count"></span></h2>
     <div class="feed">
       <table>
-        <thead><tr><th>#</th><th>Time</th><th>Agent</th><th>Tool</th><th>Arguments</th><th>Risk</th><th>Status</th></tr></thead>
+        <thead><tr><th>#</th><th>Time</th><th>Agent</th><th>Tool</th><th>Arguments</th><th>Risk</th><th>Status</th><th>Execution</th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
       <div class="empty" id="empty">No actions yet. Run <span class="mono">python demo/run_demo.py</span></div>
+      <div class="more"><button id="older" hidden>Load older</button><button id="latest" hidden>Show latest</button></div>
     </div>
   </section>
 
@@ -155,11 +162,16 @@
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const actions = new Map();
+const actions = new Map();  // rendered rows plus every pending action, by id
+const MAX_ROWS = 500;  // the feed never holds more rows than this
+const PAGE = 200;
 let lockdown = false;
+let low = 0, high = Infinity;  // the feed shows ids in [low, high]; low 0 = all history loaded, high finite = paused
+let es = null;
+const inFlight = new Set();
 
 function toast(msg) { $("toast").textContent = msg; $("toast").style.display = "block";
-  clearTimeout(toast.t); toast.t = setTimeout(() => $("toast").style.display = "none", 5000); }
+  clearTimeout(toast.t); toast.t = setTimeout(() => $("toast").style.display = "none", 6000); }
 
 // Auth rides on an HttpOnly session cookie; the custom header is the CSRF check for writes.
 async function api(path, body) {
@@ -167,8 +179,10 @@ async function api(path, body) {
                         headers: { "Content-Type": "application/json", "X-ActionGuard-CSRF": "1" } } : {};
   const r = await fetch(path, opts);
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401) { showLogin(); throw new Error("not signed in"); }
-  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  if (r.status === 401) { showLogin(); throw Object.assign(new Error("not signed in"), { status: 401 }); }
+  if (!r.ok) throw Object.assign(new Error(data.error || `HTTP ${r.status}`), { status: r.status });
+  const cursor = r.headers.get("X-Event-Cursor");
+  if (cursor !== null) Object.defineProperty(data, "cursor", { value: cursor });  // last event this answer includes
   return data;
 }
 
@@ -187,38 +201,79 @@ function argText(a) { return Object.entries(a.args).map(([k, v]) => `${k}=${JSON
 
 function rowHtml(a) {
   const t = new Date(a.ts * 1000).toLocaleTimeString();
+  const x = a.execution ? `<span class="pill x-${esc(a.execution)}">${esc(a.execution)}</span>` : `<span style="color:var(--muted)">—</span>`;
   return `<td class="mono">${a.id}</td><td class="mono">${t}</td><td>${esc(a.agent)}</td>
     <td class="mono">${esc(a.tool)}</td><td class="mono args" title="${esc(argText(a))}">${esc(argText(a))}</td>
     <td><div class="risk"><div class="bar"><i style="width:${a.risk}%;background:${riskColor(a.risk)}"></i></div><span class="mono">${a.risk}</span></div></td>
-    <td><span class="pill s-${esc(a.status)}">${esc(a.status)}</span></td>`;
+    <td><span class="pill s-${esc(a.status)}">${esc(a.status)}</span></td><td>${x}</td>`;
 }
 
 function detailHtml(a) {
   const rs = a.reasons.map(r => `<li><b>${esc(r.rule)}</b> → ${esc(r.effect)}${r.risk ? ` (+${r.risk} risk)` : ""} — ${esc(r.description)}</li>`).join("");
   const who = a.decided_by ? `<div>Decided by <b>${esc(a.decided_by)}</b></div>` : "";
-  return `<td colspan="7"><div>Why: engine verdict <b>${esc(a.decision)}</b></div><ul>${rs}</ul>${who}
+  return `<td colspan="8"><div>Why: engine verdict <b>${esc(a.decision)}</b></div><ul>${rs}</ul>${who}
     <div class="mono" style="white-space:pre-wrap;color:#b6c2cf">${esc(JSON.stringify(a.args, null, 2))}</div></td>`;
 }
 
+// A duplicate or late copy never moves an action backwards: a decision never returns to pending, and an
+// execution only moves running -> uncertain -> succeeded/failed.
+const EXEC_RANK = { running: 1, uncertain: 2, succeeded: 3, failed: 3 };
+function stale(old, a) {
+  return old && ((old.status !== "pending" && a.status === "pending")
+                 || (EXEC_RANK[a.execution] || 0) < (EXEC_RANK[old.execution] || 0));
+}
+
+function feedRows() { return $("rows").querySelectorAll("tr.row"); }
+
 function upsert(a, isNew) {
-  const old = actions.get(a.id);
-  if (old && old.status !== "pending" && a.status === "pending") return;  // a stale copy never reverts a decision
-  actions.set(a.id, a);
+  if (stale(actions.get(a.id), a)) return;
   let tr = document.querySelector(`tr[data-id="${a.id}"]`);
+  if (!tr && !(a.id >= low && a.id <= high)) {  // outside the rows on screen: only the pending panel needs it
+    if (a.status === "pending" || actions.has(a.id)) actions.set(a.id, a);
+    return;
+  }
+  actions.set(a.id, a);
   if (!tr) {
     tr = document.createElement("tr");
     tr.className = "row" + (isNew ? " new" : "");
     tr.dataset.id = a.id;
     tr.tabIndex = 0;
     tr.onclick = tr.onkeydown = e => { if (e.type === "click" || e.key === "Enter") toggle(a.id); };
-    $("rows").prepend(tr);
+    $("rows").insertBefore(tr, [...feedRows()].find(r => +r.dataset.id < a.id) || null);  // newest first
   }
   tr.innerHTML = rowHtml(a);
   const d = document.querySelector(`tr[data-detail="${a.id}"]`);
   if (d) d.innerHTML = detailHtml(a);
-  $("empty").style.display = "none";
-  $("count").textContent = actions.size;
 }
+
+// Keep at most MAX_ROWS rows: drop the oldest, or the newest after "Load older" (which pauses the live top).
+function trim(newest) {
+  const rows = [...feedRows()];
+  if (rows.length > MAX_ROWS) {
+    const drop = newest ? rows.slice(0, rows.length - MAX_ROWS) : rows.slice(MAX_ROWS);
+    for (const tr of drop) {
+      document.querySelector(`tr[data-detail="${tr.dataset.id}"]`)?.remove();
+      tr.remove();
+      if (actions.get(+tr.dataset.id)?.status !== "pending") actions.delete(+tr.dataset.id);
+    }
+    const kept = feedRows();
+    if (newest) high = +kept[0].dataset.id; else low = +kept[kept.length - 1].dataset.id;
+  }
+  const n = feedRows().length;
+  $("empty").style.display = n ? "none" : "";
+  $("count").textContent = n;
+  $("older").hidden = !low;
+  $("latest").hidden = high === Infinity;
+}
+
+$("older").onclick = async () => {
+  const page = await api(`/v1/actions?limit=100&before=${low}`).catch(err => (toast(err.message), null));
+  if (!page) return;
+  low = page.length === 100 ? page[page.length - 1].id : 0;
+  page.forEach(a => upsert(a, false));
+  trim(true);
+};
+$("latest").onclick = () => sync();
 
 function toggle(id) {
   const d = document.querySelector(`tr[data-detail="${id}"]`);
@@ -232,20 +287,34 @@ function toggle(id) {
 function renderPending() {
   const p = [...actions.values()].filter(a => a.status === "pending").sort((a, b) => a.id - b.id);
   $("pcount").textContent = p.length;
-  $("pending").innerHTML = p.length ? p.map(a => `
+  $("pending").innerHTML = p.length ? p.map(a => {
+    const off = inFlight.has(a.id) ? " disabled" : "";
+    return `
     <div class="card"><div class="t">#${a.id} · ${esc(a.agent)} → <span class="mono">${esc(a.tool)}</span></div>
       <div class="mono args" style="max-width:none;white-space:normal">${esc(argText(a))}</div>
       <div class="why">${a.reasons.filter(r => r.effect !== "allow").map(r => esc(r.description)).join(" · ")}</div>
-      <div class="btns"><button class="approve" data-act="approve" data-id="${a.id}">Approve</button>
-      <button class="reject" data-act="reject" data-id="${a.id}">Reject</button></div></div>`).join("")
+      <div class="btns"><button class="approve" data-act="approve" data-id="${a.id}"${off}>Approve</button>
+      <button class="reject" data-act="reject" data-id="${a.id}"${off}>Reject</button></div></div>`; }).join("")
     : `<div class="empty">Nothing waiting</div>`;
 }
+const HINTS = { 409: "already decided, expired, or lockdown is on — refreshed", 403: "your role cannot decide approvals",
+                404: "it no longer exists — refreshed" };
 $("pending").onclick = async e => {
   const b = e.target.closest("button[data-act]");
   if (!b) return;
-  b.disabled = true;
-  try { await api(`/v1/actions/${b.dataset.id}/${b.dataset.act}`, {}); }
-  catch (err) { b.disabled = false; toast(`Could not ${b.dataset.act} #${b.dataset.id}: ${err.message}`); }
+  const id = +b.dataset.id, act = b.dataset.act;
+  inFlight.add(id); renderPending();  // both buttons stay disabled until the server answers
+  try {
+    upsert(await api(`/v1/actions/${id}/${act}`, {}), false);
+    inFlight.delete(id);
+  } catch (err) {
+    inFlight.delete(id);
+    if (err.status === 401) return renderPending();
+    toast(`Could not ${act} #${id}: ${err.message} (${HINTS[err.status] || "check the connection and try again"})`);
+    try { upsert(await api(`/v1/actions/${id}`), false); }
+    catch (e2) { if (e2.status === 404) { actions.delete(id); } }
+  }
+  renderPending();
 };
 
 async function refreshStats() {
@@ -287,30 +356,59 @@ async function loadPolicy() {
     <span><span class="mono">${esc(r.id)}</span><br><span style="color:var(--muted)">${esc(r.description || "")}</span></span></div>`).join("");
 }
 
-async function loadSnapshot() {
-  const [list, pending] = await Promise.all([api("/v1/actions"), api("/v1/actions?status=pending&limit=1000")]);
-  [...list, ...pending].sort((a, b) => a.id - b.id).forEach(a => upsert(a, false));
-  renderPending();
-  await Promise.all([refreshStats(), loadPolicy()]);
+async function loadPending() {
+  let all = [], page = [];
+  do {  // every pending action, however many newer ones exist
+    const before = page.length ? `&before=${page[page.length - 1].id}` : "";
+    page = await api(`/v1/actions?status=pending&limit=${PAGE}${before}`);
+    all = all.concat(page);
+  } while (page.length === PAGE);
+  return all;
 }
 
-// Subscribe first, then load the snapshot, and reload it after every reconnect, so nothing created
-// during loading or a disconnect is missed. upsert() is idempotent, so duplicates are harmless.
-function connect() {
-  const es = new EventSource("/v1/events");
-  es.onopen = () => { $("live").classList.add("live"); $("liveText").textContent = "live"; loadSnapshot().catch(() => {}); };
-  es.onerror = () => { $("live").classList.remove("live"); $("liveText").textContent = "reconnecting"; };
-  es.onmessage = e => {
+// Snapshot first, remembering the last event it includes; then stream from that cursor. The server replays
+// whatever happened in between (and after any disconnect: the browser resends Last-Event-ID), or says resync.
+async function loadSnapshot() {
+  const list = await api(`/v1/actions?limit=${PAGE}`);  // its cursor predates every read below
+  const [pending] = await Promise.all([loadPending(), refreshStats(), loadPolicy()]);
+  actions.clear(); $("rows").innerHTML = "";
+  low = list.length === PAGE ? list[list.length - 1].id : 0; high = Infinity;
+  [...list, ...pending].forEach(a => upsert(a, false));
+  trim(false);
+  renderPending();
+  return list.cursor;
+}
+
+function refreshSoon() {  // a replay of many events costs one render and one stats request
+  clearTimeout(refreshSoon.t);
+  refreshSoon.t = setTimeout(() => { renderPending(); refreshStats().catch(() => {}); }, 150);
+}
+
+async function sync() {
+  if (es) { es.close(); es = null; }
+  $("live").classList.remove("live"); $("liveText").textContent = "loading";
+  let cursor;
+  try { cursor = await loadSnapshot(); }
+  catch (err) { if (err.status !== 401) setTimeout(sync, 5000); return; }
+  if (es) es.close();  // another sync finished first
+  const s = es = new EventSource(`/v1/events?since=${encodeURIComponent(cursor)}`);
+  s.onopen = () => { $("live").classList.add("live"); $("liveText").textContent = "live"; };
+  s.onerror = () => {
+    $("live").classList.remove("live"); $("liveText").textContent = "reconnecting";
+    if (s.readyState === EventSource.CLOSED && es === s) setTimeout(() => es === s && sync(), 5000);  // refused (401/503)
+  };
+  s.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.type === "action") { upsert(m.data, !actions.has(m.data.id)); renderPending(); refreshStats().catch(() => {}); }
+    if (m.type === "resync") return sync();  // missed more than the server keeps: start from a fresh snapshot
+    if (m.type === "action") { upsert(m.data, !actions.has(m.data.id)); trim(false); refreshSoon(); }
     if (m.type === "lockdown") setLockdown(m.data.enabled);
-    if (m.type === "policy") loadPolicy();
+    if (m.type === "policy") loadPolicy().catch(() => {});
   };
 }
 
 async function start() {
   try { const me = await api("/v1/me"); $("me").textContent = `${me.name} (${me.role})`; } catch { return; }
-  connect();
+  sync();
 }
 start();
 </script>
