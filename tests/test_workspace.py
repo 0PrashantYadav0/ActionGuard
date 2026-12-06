@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 
 from actionguard import Blocked, Guard
-from actionguard.executor import MAX_READ, ExecutionFailed, read_workspace, workspace_tool
+from actionguard.executor import MAX_READ, ExecutionFailed, digest, read_workspace, workspace_tool
+from actionguard.redact import redact
 from actionguard.server import MAX_STORED_RESULT, main
 from test_hardening import TempGateway
 
@@ -170,18 +171,26 @@ class WorkspaceGatewayTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        (root / "big.txt").write_bytes(b"x" * (MAX_STORED_RESULT + 1))
+        (root / "big.txt").write_bytes(b"password=hunter2 " + b"x" * (MAX_STORED_RESULT + 1))
         (root / "small.txt").write_bytes(b"y" * 100)
         t = TempGateway(rules=[{"id": "allow-ws", "tool": "read_workspace", "effect": "allow"}])
         t.options = {"registry": {"read_workspace": workspace_tool(str(root))}}
         with t:
             g = Guard("bot1", url=t.url, token="tok-bot1", poll_seconds=0.05)
-            self.assertEqual(g.execute("read_workspace", path="big.txt")["content"], "x" * (MAX_STORED_RESULT + 1))
+            raw = read_workspace(str(root), "big.txt")
+            redacted = redact(raw)
+            self.assertNotEqual(raw, redacted)
+            self.assertEqual(g.execute("read_workspace", path="big.txt"), redacted)
             self.assertEqual(g.execute("read_workspace", path="small.txt")["content"], "y" * 100)
             big, small = [json.loads(r["result"]) for r in
                           t.gw.store.db.execute("SELECT result FROM executions ORDER BY action_id")]
             self.assertEqual(small["content"], "y" * 100)
             self.assertEqual(set(big), {"result_omitted", "result_bytes", "result_digest"})
+            self.assertEqual(big["result_digest"], digest(redacted))  # never the pre-redaction digest
+            self.assertNotEqual(big["result_digest"], digest(raw))
+            audited = t.gw.store.db.execute("SELECT data FROM audit WHERE event='execution_succeeded' "
+                                            "ORDER BY seq LIMIT 1").fetchone()["data"]
+            self.assertEqual(json.loads(audited)["result_digest"], digest(raw))  # the ledger keeps the original
             self.assertGreater(big["result_bytes"], MAX_STORED_RESULT)
             code, ex = t.call(f"/v1/actions/{t.gw.store.list(limit=2)[1]['id']}/execution", token="tok-bot1")
             self.assertEqual((code, ex["result"]), (200, big))

@@ -197,7 +197,9 @@ class Gateway:
             result = stored = redact(result, fields)
             size = len(canonical(result).encode())
             if size > MAX_STORED_RESULT:  # a 1 MiB read per call would fill the disk: keep a summary only
-                stored = {"result_omitted": True, "result_bytes": size, "result_digest": data["result_digest"]}
+                # digest of the redacted copy: the API serves this, and a pre-redaction digest would let a
+                # reader confirm guesses of redacted values offline (the audit ledger keeps that one)
+                stored = {"result_omitted": True, "result_bytes": size, "result_digest": digest(result)}
         execution = self.store.finish_execution(action_id, frm, to, event or f"execution_{to}", data, stored, error)
         if execution:
             if stored is not result:
