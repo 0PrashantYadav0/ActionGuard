@@ -566,7 +566,7 @@ For tools in the gateway's **registry** the agent no longer runs the tool. It as
 action that is already `allowed` or `approved`, and the gateway calls the downstream service with a
 credential only the gateway holds. Tools outside the registry behave exactly as before: the SDK checks,
 and the agent process runs the function. Bypass by an agent that still holds raw credentials for those
-tools remains possible until deployment isolation exists (issue #10).
+tools remains possible outside the isolated reference deployment (§14, issue #10).
 
 **Components** (`actionguard/executor.py`): a `Tool` is a name, an argument schema (`params`: name →
 `string | integer | number | boolean`, a `required` set), `run(args, idempotency_key)` and
@@ -646,3 +646,47 @@ erDiagram
         REAL created
     }
 ```
+
+## 14. Isolated reference deployment and workspace reads (issue #10)
+
+The registry only prevents bypass when the agent cannot reach the service itself. `deployment/` is one
+supported topology (Docker Compose v2 on Linux) where that is enforced and tested:
+
+```mermaid
+flowchart LR
+    subgraph AN["agent_net (internal: no egress)"]
+        AG["agent container<br/>uid 65534<br/>env: agent token, gateway URL"]
+    end
+    subgraph SN["service_net (internal)"]
+        PS["payments<br/>(actionguard.testservice)"]
+    end
+    GW["gateway container<br/>uid 10001<br/>--payment-service, --workspace"]
+    V[("volume gateway-data<br/>db, payloads, audit.key")]
+    W[("workspace/ (ro)")]
+    AG -- "HTTP :8700" --> GW
+    GW -- "Bearer service token" --> PS
+    GW --- V
+    GW --- W
+```
+
+The agent shares no network with the payments service, holds no service token, and has no mount of the
+gateway volume, policy, principals or workspace. `deployment/check_isolation.py` runs in the agent
+container on every CI build and checks each of those, plus that the mediated `transfer_funds` and
+`read_workspace` calls succeed and workspace escapes fail. Setup, trusted components and limits are in
+[deployment/README.md](../deployment/README.md).
+
+**Workspace-read adapter** (`executor.read_workspace`, registered with `--workspace DIR` as
+`read_workspace(path: string)`). Resolution never uses a path string the kernel could re-resolve
+differently later:
+
+1. Refuse an empty path, a NUL byte, a leading `/`, or any `..` component; drop `.` and empty components.
+2. `os.open(root, O_RDONLY | O_DIRECTORY)`, then each directory component with
+   `os.open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=parent)`, closing the parent after each step.
+3. Open the last component with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` relative to its parent (`O_NONBLOCK`
+   so a FIFO cannot hang the gateway), `fstat` the descriptor and require a regular file with one hard link.
+4. Read at most `MAX_READ` (1 MiB); return `{path, content (UTF-8, errors replaced), size, truncated}`.
+
+Because every step is relative to a descriptor already inside the root and no symlink is followed, a
+directory swapped for a symlink between the policy check and the read (or during the walk) makes the open
+fail instead of escaping. Every refusal raises `ExecutionFailed`, so the execution ends `failed`. `lookup`
+returns `None`: a read has no downstream effect, so an uncertain read reconciles to `failed`.

@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .audit import gen_key, load_keys
 from .engine import Engine, Policy, PolicyError
-from .executor import ExecutionFailed, canonical, digest, payment_tool, validate
+from .executor import ExecutionFailed, canonical, digest, payment_tool, validate, workspace_tool
 from .redact import redact
 from .store import STATUSES, Refused, Store
 
@@ -597,6 +597,7 @@ def main(argv=None):
     ap.add_argument("--hash-token", metavar="TOKEN", help="print the SHA-256 to put in a principals file, then exit")
     ap.add_argument("--payment-service", metavar="URL",
                     help="execute transfer_funds through this payments service (token: ACTIONGUARD_PAYMENT_TOKEN)")
+    ap.add_argument("--workspace", metavar="DIR", help="execute read_workspace: read files under DIR only")
     a = ap.parse_args(argv)
 
     if a.hash_token:
@@ -617,6 +618,11 @@ def main(argv=None):
         if not token:
             sys.exit("--payment-service needs the downstream token in ACTIONGUARD_PAYMENT_TOKEN.")
         tool = payment_tool(a.payment_service, token)
+        registry[tool.name] = tool
+    if a.workspace:
+        if not os.path.isdir(a.workspace):
+            sys.exit(f"--workspace {a.workspace} is not a directory.")
+        tool = workspace_tool(os.path.abspath(a.workspace))
         registry[tool.name] = tool
     policy = a.policy or str(DEMO_POLICY if a.demo else DEFAULT_POLICY)
     os.umask(0o077)  # db, payload store and SQLite journals are private to the gateway user
@@ -644,8 +650,10 @@ def main(argv=None):
     else:
         print("WARNING: no --audit-key-file: new audit records are only hash-chained (legacy v1), so anyone "
               "who can write the database can rewrite them undetected.", file=sys.stderr)
-    if registry:
-        print(f"gateway-owned execution: {', '.join(registry)} -> {a.payment_service}")
+    if a.payment_service:
+        print(f"gateway-owned execution: transfer_funds -> {a.payment_service}")
+    if a.workspace:
+        print(f"gateway-owned execution: read_workspace -> files under {os.path.abspath(a.workspace)}")
     if a.demo and not a.principals:
         print("DEMO MODE: public credentials. Dashboard login: demo-admin-token. Never expose this port.")
     try:

@@ -1,0 +1,6 @@
+{
+  "principals": [
+    {"name": "ops-agent", "role": "agent", "token_sha256": "6cd86bccf91c461b7d6f5f8babb0dc4cb9e4706d2812abd5d7519086a9698ee9"},
+    {"name": "operator", "role": "admin", "token_sha256": "88782dfa8fd2b723df9c07aa5050fa63244f5f98397aaaad82e5a5099e8d750b"}
+  ]
+}

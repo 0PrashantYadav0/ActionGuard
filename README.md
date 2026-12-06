@@ -102,6 +102,17 @@ receipt = guard.execute("transfer_funds", amount=250, to_account="ACME-VENDOR-00
 `guard.execute` checks, waits for approval if needed, then asks the gateway to run the approved
 snapshot once (idempotency key) and returns the service's result, or raises `Blocked`.
 
+`--workspace DIR` adds `read_workspace(path)`: the gateway reads a regular file under `DIR`, refusing absolute
+paths, `..`, and symlinks at any depth (opened component by component, so swapping a directory mid-read cannot
+escape).
+
+### Isolated reference deployment
+
+[`deployment/`](deployment/README.md) runs the agent, the gateway and the test payments service in separate
+containers (Docker Compose v2 on Linux): the agent has no service token, no gateway files and no network route
+except to the gateway. `docker compose -f deployment/docker-compose.yml up --build --abort-on-container-exit
+--exit-code-from agent` checks this from inside the agent container (also run in CI).
+
 ### Audit keys and checkpoints
 
 Audit records are HMAC-authenticated with a key kept outside the database (`--demo` creates
@@ -119,11 +130,12 @@ deleted or rewritten records up to it. See the user manual §2.
 | `actionguard/audit.py` | Audit key files (create, rotate) and the offline `checkpoint` / `verify` CLI |
 | `actionguard/server.py` | HTTP API, credentials and roles, browser sessions, server-sent events, expiry worker |
 | `actionguard/sdk.py` | Client SDK (`Guard`, `@protect`, `Guard.execute`, `Blocked`) |
-| `actionguard/executor.py` | Registry of gateway-executed tools, argument schemas, payment adapter |
+| `actionguard/executor.py` | Registry of gateway-executed tools, argument schemas, payment and workspace-read adapters |
 | `actionguard/testservice.py` | Controlled local payments service for the executor |
 | `actionguard/redact.py` | Removes secrets from arguments before they are stored or shown |
 | `actionguard/policies/` | `default.json` (conservative) and `demo.json` (used only with `--demo`) |
 | `actionguard/dashboard.html` | Single-file live console |
+| `deployment/` | Isolated reference deployment (Docker Compose) and its in-container isolation check |
 | `demo/` | Scripted scenarios, mock tools, tamper script, optional Claude agent |
 | `eval/` | Labelled benchmark of agent tool calls and its runner |
 | `tests/` | Unit, integration and regression tests |
