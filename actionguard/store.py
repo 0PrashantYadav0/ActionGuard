@@ -97,7 +97,9 @@ def _key_bytes(audit_keys):
 
 
 class Store:
-    def __init__(self, path, audit_keys=None):
+    def __init__(self, path, audit_keys=None, check_key=True):
+        """check_key: refuse a key file that cannot verify this ledger (off only for offline verify, which
+        reports exactly which record fails)."""
         self.keys = _key_bytes(audit_keys)
         self.key_id = audit_keys["current"] if audit_keys else None  # new records: v2 under this key
         if self.key_id is not None and self.key_id not in self.keys:
@@ -123,11 +125,23 @@ class Store:
                 if col not in cols:
                     self.db.execute(f"ALTER TABLE audit ADD COLUMN {col} {kind}")
             self.db.commit()
-            keyed = self.db.execute("SELECT 1 FROM audit WHERE v=2 LIMIT 1").fetchone()
-        if keyed and self.key_id is None:  # a legacy record after them would read as a downgrade attack forever
+            if path != ":memory:":  # upgraded databases now hold args_digest: owner-only, like the payloads
+                os.chmod(path, os.stat(path).st_mode & 0o600)  # only ever removes access
+            newest = self.db.execute("SELECT * FROM audit WHERE v=2 ORDER BY seq DESC LIMIT 1").fetchone()
+            ids = {r[0] for r in self.db.execute("SELECT DISTINCT key_id FROM audit WHERE v=2")}
+        if newest and self.key_id is None:  # a legacy record after them would read as a downgrade attack forever
             self.db.close()
             raise ValueError(f"audit ledger {path} holds HMAC-authenticated records but no audit key was given: "
                              "start with --audit-key-file (restore the key file if it is missing)")
+        # A regenerated or wrong key file would make every later record unverifiable: check the key ids and
+        # the newest record's MAC (one HMAC) before writing anything under it.
+        if newest and check_key and (ids - set(self.keys) or not hmac.compare_digest(newest["hash"], _hash(
+                newest["prev_hash"], newest["ts"], newest["action_id"], newest["event"], newest["data"],
+                self.keys[newest["key_id"]]))):
+            self.db.close()
+            raise ValueError(f"audit key does not match this ledger {path}: restore its original key file (a "
+                             "regenerated key cannot verify old records), or run python -m actionguard.audit "
+                             "verify to find a changed record")
 
     def close(self):
         with self.lock:
@@ -153,10 +167,14 @@ class Store:
         action row and execution row matches the state its audit events lead to."""
         keys = self.keys if keys is None else _key_bytes(keys)
         # ponytail: full scan in memory under the store lock; verify in pages from the last checkpoint at scale
-        with self.lock:  # one snapshot: ledger and tables are compared at the same moment
-            rows = self.db.execute("SELECT * FROM audit ORDER BY seq").fetchall()
-            status = dict(self.db.execute("SELECT id, status FROM actions").fetchall())
-            state = dict(self.db.execute("SELECT action_id, state FROM executions").fetchall())
+        with self.lock:  # one read transaction: ledger and tables are compared at the same moment,
+            self.db.execute("BEGIN")  # even against another process writing the file
+            try:
+                rows = self.db.execute("SELECT * FROM audit ORDER BY seq").fetchall()
+                status = dict(self.db.execute("SELECT id, status FROM actions").fetchall())
+                state = dict(self.db.execute("SELECT action_id, state FROM executions").fetchall())
+            finally:
+                self.db.commit()
         out = _check_chain(rows, keys)
         out["checkpoint"], cp_reason = _check_checkpoint(checkpoint, keys, rows)
         mismatches = _reconcile(rows, status, state)

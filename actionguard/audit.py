@@ -7,10 +7,12 @@ Key file (keep it outside the database, readable only by the gateway's user):
     {"current": "k2", "keys": {"k1": "<64 hex>", "k2": "<64 hex>"}}
 """
 import argparse
+import contextlib
 import json
 import os
 import re
 import secrets
+import sqlite3
 import sys
 
 from .store import Store
@@ -40,11 +42,20 @@ def gen_key(path):
     data["keys"][f"k{n}"] = secrets.token_hex(32)
     data["current"] = f"k{n}"
     tmp = f"{path}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.chmod(tmp, 0o600)  # before writing: a stale temp file may have had a wider mode
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)  # a stale temp file (or a symlink planted there) from an earlier crash; unlink never follows
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.fchmod(fd, 0o600)  # on the descriptor: exactly 0600 whatever the umask, and no path to race
     with os.fdopen(fd, "w") as f:
         json.dump(data, f)
+        f.flush()
+        os.fsync(fd)  # on disk before the rename: a crash never leaves an empty key file
     os.replace(tmp, path)  # atomic: a crash leaves the old file or the new one, never half of one
+    dfd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+    try:
+        os.fsync(dfd)  # the rename itself survives a crash
+    finally:
+        os.close(dfd)
     return data["current"]
 
 
@@ -70,10 +81,12 @@ def main(argv=None):
                 checkpoint = json.load(f)
     except (OSError, ValueError) as e:
         sys.exit(str(e))
-    try:
-        store = Store(a.db, audit_keys=keys)
+    try:  # verify reports a wrong key record by record; a checkpoint must never be MAC'd under one
+        store = Store(a.db, audit_keys=keys, check_key=a.cmd == "checkpoint")
     except ValueError as e:  # a keyed ledger needs its key even to be verified
         sys.exit(str(e))
+    except (OSError, sqlite3.Error) as e:  # e.g. a read-only copy: the CLI opens the payload file for writing
+        sys.exit(f"cannot open {a.db}: {e} (work on a writable copy)")
     try:
         if a.cmd == "checkpoint":
             print(json.dumps(store.checkpoint()))
@@ -81,6 +94,8 @@ def main(argv=None):
         result = store.verify_chain(checkpoint=checkpoint)
         print(json.dumps(result, indent=2))
         return 0 if result["ok"] else 1
+    except sqlite3.Error as e:
+        sys.exit(f"cannot read {a.db}: {e}")
     finally:
         store.close()
 

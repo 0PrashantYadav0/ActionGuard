@@ -54,6 +54,7 @@ jobs:
 
   deployment:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Isolated reference deployment (checks run inside the agent container)

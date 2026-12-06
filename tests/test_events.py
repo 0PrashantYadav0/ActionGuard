@@ -4,6 +4,8 @@ import json
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler
+from unittest import mock
 
 from actionguard import server
 from test_hardening import TempGateway
@@ -57,6 +59,12 @@ class EventTests(unittest.TestCase):
         while len(self.t.gw.subscribers) != n:
             self.assertLess(time.time(), deadline, "subscribers never registered")
             time.sleep(0.01)
+
+    def test_failed_header_write_releases_the_slot(self):
+        with mock.patch.object(BaseHTTPRequestHandler, "end_headers", side_effect=OSError("client gone")), \
+                self.assertRaises((http.client.HTTPException, OSError)):
+            self.get("/v1/events")
+        self.wait_subscribers(0)
 
     def test_event_ids_strictly_increase(self):
         resp = self.stream()

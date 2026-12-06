@@ -31,6 +31,7 @@ MAX_DEPTH = 32  # nesting limit for action arguments
 MAX_ID = 2 ** 63 - 1  # SQLite INTEGER range
 KEY_RX = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z")  # idempotency keys
 PAYLOAD_RETENTION = 86400  # seconds an unexecuted payload snapshot is kept
+MAX_STORED_RESULT = 65_536  # bytes of canonical JSON kept per execution result; larger ones keep a summary
 
 
 def _too_deep(value, limit=MAX_DEPTH):
@@ -168,14 +169,21 @@ class Gateway:
         if args is None:  # this key already claimed the action: report, never dispatch again
             return execution
         self.publish("action", self.store.get(action_id))
+        error = None
         try:
             result = spec.run(args, key)
             canonical(result)  # a result that cannot be digested and stored cannot be vouched for
+            to = "succeeded"
         except ExecutionFailed as e:
-            return self._finish(action_id, "running", "failed", error=e)
+            to, result, error = "failed", None, e
         except Exception as e:  # timeout, 5xx, adapter bug: it may have happened downstream
-            return self._finish(action_id, "running", "uncertain", error=e)
-        return self._finish(action_id, "running", "succeeded", result=result)
+            to, result, error = "uncertain", None, e
+        try:
+            return self._finish(action_id, "running", to, result=result, error=error)
+        except Exception as e:  # e.g. database busy: name the stuck row, never the result or arguments
+            print(f"execution of action {action_id}: outcome {to!r} not recorded ({type(e).__name__}); it stays "
+                  "'running' until a restart reconciles it", file=sys.stderr)
+            raise
 
     def _finish(self, action_id, frm, to, event=None, data=None, result=None, error=None):
         fields = self.engine.policy.redact_fields
@@ -183,11 +191,17 @@ class Gateway:
         if error is not None:
             error = redact(str(error)[:500] or type(error).__name__, fields)
             data["error"] = error
+        stored = None
         if result is not None:
             data["result_digest"] = digest(result)
-            result = redact(result, fields)
-        execution = self.store.finish_execution(action_id, frm, to, event or f"execution_{to}", data, result, error)
+            result = stored = redact(result, fields)
+            size = len(canonical(result).encode())
+            if size > MAX_STORED_RESULT:  # a 1 MiB read per call would fill the disk: keep a summary only
+                stored = {"result_omitted": True, "result_bytes": size, "result_digest": data["result_digest"]}
+        execution = self.store.finish_execution(action_id, frm, to, event or f"execution_{to}", data, stored, error)
         if execution:
+            if stored is not result:
+                execution["result"] = result  # this response is the only copy of the full result
             self.publish("action", self.store.get(action_id))
         return execution
 
@@ -543,13 +557,13 @@ def make_handler(gw):
                         backlog = [e for e in gw.events if e[0] > since]
             if q is None:
                 return self._send(503, {"error": f"too many live streams (limit {MAX_SUBSCRIBERS})"})
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.connection.settimeout(60)  # a client that stops reading cannot hold this thread forever
             backlog = collections.deque(backlog)
-            try:
+            try:  # from here on the slot is always released, even if the headers cannot be written
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.connection.settimeout(60)  # a client that stops reading cannot hold this thread forever
                 while True:
                     if backlog:
                         event = backlog.popleft()
@@ -617,6 +631,8 @@ def main(argv=None):
         token = os.environ.get("ACTIONGUARD_PAYMENT_TOKEN")
         if not token:
             sys.exit("--payment-service needs the downstream token in ACTIONGUARD_PAYMENT_TOKEN.")
+        if not token.isprintable() or token != token.strip():  # never echo it: it is a credential
+            sys.exit("ACTIONGUARD_PAYMENT_TOKEN has surrounding whitespace or non-printable characters.")
         tool = payment_tool(a.payment_service, token)
         registry[tool.name] = tool
     if a.workspace:

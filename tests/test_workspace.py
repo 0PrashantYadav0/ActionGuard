@@ -1,6 +1,7 @@
 """Workspace-read adapter (#10): reads stay under the root through traversal, symlinks and path replacement."""
 import contextlib
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from actionguard import Blocked, Guard
 from actionguard.executor import MAX_READ, ExecutionFailed, read_workspace, workspace_tool
-from actionguard.server import main
+from actionguard.server import MAX_STORED_RESULT, main
 from test_hardening import TempGateway
 
 INSIDE, SECRET = "inside the workspace\n", "OUTSIDE SECRET\n"
@@ -164,6 +165,27 @@ class WorkspaceGatewayTests(unittest.TestCase):
             rows = t.gw.store.db.execute("SELECT state FROM executions ORDER BY action_id").fetchall()
             self.assertEqual([r["state"] for r in rows], ["succeeded"] + ["failed"] * 4)
 
+
+    def test_large_result_is_returned_but_not_stored(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "big.txt").write_bytes(b"x" * (MAX_STORED_RESULT + 1))
+        (root / "small.txt").write_bytes(b"y" * 100)
+        t = TempGateway(rules=[{"id": "allow-ws", "tool": "read_workspace", "effect": "allow"}])
+        t.options = {"registry": {"read_workspace": workspace_tool(str(root))}}
+        with t:
+            g = Guard("bot1", url=t.url, token="tok-bot1", poll_seconds=0.05)
+            self.assertEqual(g.execute("read_workspace", path="big.txt")["content"], "x" * (MAX_STORED_RESULT + 1))
+            self.assertEqual(g.execute("read_workspace", path="small.txt")["content"], "y" * 100)
+            big, small = [json.loads(r["result"]) for r in
+                          t.gw.store.db.execute("SELECT result FROM executions ORDER BY action_id")]
+            self.assertEqual(small["content"], "y" * 100)
+            self.assertEqual(set(big), {"result_omitted", "result_bytes", "result_digest"})
+            self.assertGreater(big["result_bytes"], MAX_STORED_RESULT)
+            code, ex = t.call(f"/v1/actions/{t.gw.store.list(limit=2)[1]['id']}/execution", token="tok-bot1")
+            self.assertEqual((code, ex["result"]), (200, big))
+            self.assertTrue(t.gw.store.verify_chain()["ok"])
 
 if __name__ == "__main__":
     unittest.main()

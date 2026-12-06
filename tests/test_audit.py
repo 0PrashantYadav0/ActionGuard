@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from actionguard import audit, server
 from actionguard.executor import canonical, digest
@@ -237,6 +238,61 @@ class AuditTests(unittest.TestCase):
         s.log_event("policy_reloaded", {"by": "root"})
         self.assertTrue(s.verify_chain()["ok"])
 
+    def test_regenerated_or_incomplete_key_file_is_refused(self):
+        s = Store(self.db, audit_keys=K12)
+        s.log_event("policy_reloaded", {"by": "root"})
+        s.close()
+        k1 = {"current": "k1", "keys": {"k1": K12["keys"]["k1"]}}  # k2 signed records but is missing
+        regenerated = {"current": "k2", "keys": {"k1": K12["keys"]["k1"], "k2": "33" * 32}}  # same id, new bytes
+        for keys in (k1, regenerated):
+            with self.subTest(keys=keys["current"]), self.assertRaisesRegex(ValueError, "audit key does not match"):
+                Store(self.db, audit_keys=keys)
+        self.assertEqual(len(self.store(K12).verify_chain()["head"]), 64)  # the right file still opens
+        unchecked = Store(self.db, audit_keys=regenerated, check_key=False)  # offline verify: reports, not refuses
+        self.addCleanup(unchecked.close)
+        self.assertFalse(unchecked.verify_chain()["ok"])
+
+    def test_changed_newest_record_is_refused_at_open(self):
+        s = Store(self.db, audit_keys=K1)
+        self.fill(s, 2)
+        s.close()
+        self.sql("UPDATE audit SET data = replace(data, '\"deny\"', '\"allow\"') WHERE seq = 2")
+        with self.assertRaisesRegex(ValueError, "audit key does not match"):
+            Store(self.db, audit_keys=K1)
+        with contextlib.redirect_stdout(io.StringIO()) as out:  # offline verify still says which record
+            self.assertEqual(audit.main(["verify", "--db", self.db, "--audit-key-file", self.keyfile(K1)]), 1)
+        self.assertIn("record #2: MAC mismatch", out.getvalue())
+        with self.assertRaises(SystemExit) as cm:
+            audit.main(["checkpoint", "--db", self.db, "--audit-key-file", self.keyfile(K1)])
+        self.assertIn("audit key does not match", str(cm.exception.code))
+
+    def keyfile(self, keys):
+        path = Path(self.tmp.name) / "k.json"
+        path.write_text(json.dumps(keys))
+        return str(path)
+
+    def test_upgraded_database_becomes_owner_only(self):
+        sqlite3.connect(self.db).close()
+        os.chmod(self.db, 0o644)
+        self.store(None)
+        self.assertEqual(stat.S_IMODE(os.stat(self.db).st_mode), 0o600)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores file modes")
+    def test_cli_on_a_read_only_copy_fails_cleanly(self):
+        self.store(None).log_event("policy_reloaded", {"by": "root"})
+        ro = Path(self.tmp.name) / "ro"
+        ro.mkdir()
+        Path(self.db).rename(ro / "a.db")
+        ro.chmod(0o555)
+        try:
+            r = subprocess.run([sys.executable, "-m", "actionguard.audit", "verify", "--db", str(ro / "a.db")],
+                               capture_output=True, text=True, cwd=ROOT)
+        finally:
+            ro.chmod(0o755)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot open", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
     def test_demo_refuses_a_new_key_for_a_keyed_ledger(self):
         key = f"{self.db}.auditkey"
         audit.gen_key(key)
@@ -289,6 +345,27 @@ class KeyFileTests(unittest.TestCase):
             self.assertEqual(second["keys"]["k1"], first["keys"]["k1"])
             self.assertEqual(len(second["keys"]["k2"]), 64)
             self.assertFalse(os.path.exists(path + ".tmp"))
+
+    def test_key_file_write_is_exclusive_private_and_durable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, victim = str(Path(tmp) / "g.auditkey"), Path(tmp) / "victim"
+            victim.write_text("untouched")
+            os.symlink(victim, path + ".tmp")  # planted at the temp path: must not be written through
+            umask = os.umask(0)
+            self.addCleanup(os.umask, umask)
+            calls, real_fsync, real_replace = [], os.fsync, os.replace
+            with mock.patch("os.fsync", side_effect=lambda fd: calls.append("fsync") or real_fsync(fd)), \
+                    mock.patch("os.replace", side_effect=lambda *a: calls.append("replace") or real_replace(*a)):
+                audit.gen_key(path)
+            self.assertEqual(calls, ["fsync", "replace", "fsync"])  # file synced before the rename, then the dir
+            self.assertEqual(victim.read_text(), "untouched")
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            before = Path(path).read_text()
+            with mock.patch("os.replace", side_effect=OSError("crash during rotation")), \
+                    self.assertRaises(OSError):
+                audit.gen_key(path)
+            self.assertEqual(Path(path).read_text(), before)  # the old key file survives intact
+            self.assertEqual(audit.gen_key(path), "k2")  # and the leftover temp file does not block a retry
 
     def test_bad_key_file_is_rejected_without_quoting_keys(self):
         with tempfile.TemporaryDirectory() as tmp:

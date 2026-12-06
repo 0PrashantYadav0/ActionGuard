@@ -85,8 +85,9 @@ gateway refuses to start with the flag and no token). Unregistered tools behave 
 Execution record: `{"action_id", "state", "idempotency_key", "started", "finished", "result", "error",
 "args_digest", "policy_digest"}`. `state` is `running`, `succeeded`, `failed` (definitely not done: 4xx,
 connection refused, or a startup lookup found nothing) or `uncertain` (timeout, 5xx, crash; the gateway never
-retries). `result` is redacted with the policy's `redact_fields`. `args_digest` is present only for the owning
-agent.
+retries). `result` is redacted with the policy's `redact_fields`. A result over 64 KiB of JSON is returned in full
+only by the `execute` call; the stored record (and later reads) keep `{"result_omitted", "result_bytes",
+"result_digest"}`. `args_digest` is present only for the owning agent.
 
 **`GET /v1/actions/{id}/execution`**: owner agent or reviewer+; `200` execution record, `404` if the action
 is not visible or has no execution.
@@ -142,7 +143,8 @@ returns:
 The response never carries audit data or keys. The same checks run offline:
 `python -m actionguard.audit checkpoint --db DB --audit-key-file K` prints a checkpoint, and
 `python -m actionguard.audit verify --db DB [--audit-key-file K] [--checkpoint FILE]` prints the result and
-exits 0 if `ok`, else 1.
+exits 0 if `ok`, else 1. For a large ledger, run it against a copy (`sqlite3 DB ".backup copy.db"`) so the read
+does not hold up the live gateway.
 
 ### 0.9 Ordered, resumable live events (issue #12, after 1.1)
 

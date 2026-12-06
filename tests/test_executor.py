@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import socket
+import sqlite3
 import stat
 import threading
 import time
@@ -15,8 +16,9 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
-from actionguard import Blocked, Guard, testservice
+from actionguard import Blocked, Guard, server, testservice
 from actionguard.executor import ExecutionFailed, ExecutionUncertain, canonical, digest, payment_tool
 from actionguard.server import PAYLOAD_RETENTION
 from test_hardening import StubGuard, TempGateway, act
@@ -267,8 +269,8 @@ class ExecutorTests(unittest.TestCase):
 
     def test_crash_after_dispatch_reconciles_to_succeeded(self):
         a = self.submit(50)
-        _, args = self.claim(a["id"])
-        self.t.gw.registry["transfer_funds"].run(args, "k1")  # the side effect happened, then the gateway died
+        _, args = self.claim(a["id"], "order:42")  # ':' is URL-quoted on the lookup path
+        self.t.gw.registry["transfer_funds"].run(args, "order:42")  # the side effect happened, then the gateway died
         self.restart()
         code, ex = self.t.call(f"/v1/actions/{a['id']}/execution", token="tok-bot1")
         self.assertEqual((code, ex["state"]), (200, "succeeded"))
@@ -313,6 +315,17 @@ class ExecutorTests(unittest.TestCase):
         self.restart()
         state = {a["id"]: self.t.gw.store.execution(a["id"])["state"] for a in (bad, good)}
         self.assertEqual(state, {bad["id"]: "uncertain", good["id"]: "succeeded"})
+
+    def test_unrecorded_outcome_is_logged_without_secrets(self):
+        a = self.submit(50)
+        logs = io.StringIO()
+        with mock.patch.object(self.t.gw.store, "finish_execution", side_effect=sqlite3.OperationalError("locked")), \
+                contextlib.redirect_stderr(logs), self.assertRaises(sqlite3.OperationalError):
+            self.t.gw.execute(a["id"], "bot1", "k1")
+        self.assertIn(f"action {a['id']}: outcome 'succeeded' not recorded (OperationalError)", logs.getvalue())
+        self.assertNotIn(TOKEN, logs.getvalue())
+        self.assertNotIn(VENDOR, logs.getvalue())
+        self.assertEqual(self.t.gw.store.execution(a["id"])["state"], "running")
 
     # --- audit, payload store, schema ---------------------------------------------------------
     def test_audit_records_execution_with_digests(self):
@@ -426,6 +439,20 @@ class ExecutorTests(unittest.TestCase):
         srv.answer = (200, b'{"payment_id": Infinity}')
         with self.assertRaises(ExecutionUncertain):
             svc.lookup("c1")
+
+    def test_malformed_token_fails_without_sending_or_leaking(self):
+        bad = "pay-tok-bad\r\nX-Evil: 1"
+        self.t.gw.registry = registry(self.svc_url, token=bad)
+        a = self.submit(50)
+        code, ex = self.execute(a["id"])
+        self.assertEqual((code, ex["state"]), (200, "failed"))  # definitely not sent: not uncertain
+        self.assertNotIn("pay-tok-bad", json.dumps(ex) + json.dumps(self.events(a["id"])))
+        self.assertEqual(self.payments(), 0)
+        for token in (bad, " " + TOKEN, TOKEN + "\n"):
+            with mock.patch.dict(os.environ, {"ACTIONGUARD_PAYMENT_TOKEN": token}), \
+                    self.assertRaises(SystemExit) as cm:
+                server.main(["--demo", "--payment-service", self.svc_url, "--db", self.t.db + ".x"])
+            self.assertNotIn(token.strip(), str(cm.exception.code))
 
     # --- service and SDK -----------------------------------------------------------------------
     def test_service_requires_token_and_dedupes_keys(self):

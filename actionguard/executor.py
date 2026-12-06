@@ -84,6 +84,11 @@ class PaymentService:
             try:
                 conn.request(method, self.url.path.rstrip("/") + path,
                              json.dumps(body).encode() if body is not None else None, headers)
+            except ValueError:  # http.client refuses a malformed header before sending; never quote the token
+                raise ExecutionFailed("payment request not sent: malformed header (check the payment token)") from None
+            except (OSError, http.client.HTTPException) as e:
+                raise ExecutionUncertain(f"no usable answer from payment service: {type(e).__name__}") from None
+            try:
                 r = conn.getresponse()
                 raw = r.read()
             except (OSError, http.client.HTTPException) as e:

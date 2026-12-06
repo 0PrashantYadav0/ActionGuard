@@ -13,6 +13,7 @@ import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 KEY_RX = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z")
 
@@ -40,7 +41,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
         with self.server.lock:
-            record = self.server.payments.get(m[1])
+            record = self.server.payments.get(unquote(m[1]))  # clients quote the key (':' -> %3A)
         return self._send(200, record) if record else self._send(404, {"error": "no such payment"})
 
     def do_POST(self):
