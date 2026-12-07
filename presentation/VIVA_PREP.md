@@ -1,10 +1,10 @@
 # ActionGuard: presentation and viva prep
 
-Everything here matches the code on `harden/p1` (PR #20) and the numbers in `eval/results/results.md`. If a panel member asks for a number, quote it from this sheet.
+Everything here matches the code on the `future-scope` branch, the report in `report/`, and the numbers in `eval/results/results.md` (benchmark run of 2026-12-07). If a panel member asks for a number, quote it from this sheet.
 
 ## 1. The one-minute pitch (learn this by heart)
 
-> AI agents now run shell commands, query databases, send email and move money. Most defences try to stop the model from being fooled. That fails often: on AgentDojo the strongest attack fools GPT-4o about 58% of the time. ActionGuard assumes the model *will* be fooled and limits the damage. Every tool call goes to a gateway first. A declarative policy and a risk score decide allow, deny, or hold for a human. A kill switch and a rate limit sit in front, and every decision goes into a hash-chained audit log. On 151 labelled tool calls it intercepted all 108 attacks and denied no benign call, at about 0.75 ms per check.
+> AI agents now run shell commands, query databases, send email and move money. Most defences try to stop the model from being fooled. That fails often: on AgentDojo the strongest attack fools GPT-4o about 58% of the time. ActionGuard assumes the model *will* be fooled and limits the damage. Every tool call goes to a gateway first. A declarative policy and a risk score decide allow, deny, or hold for a human. A kill switch and a rate limit sit in front, and every decision goes into an HMAC-authenticated, hash-chained audit log. For registered tools the gateway runs the call itself, with a credential the agent never sees. On 151 labelled tool calls it intercepted all 108 attacks and denied no benign call, at under a millisecond per check. We wrote that benchmark ourselves, so those two numbers are an upper bound.
 
 ## 2. Numbers to remember
 
@@ -18,31 +18,35 @@ Everything here matches the code on `harden/p1` (PR #20) and the numbers in `eva
 | Ablation: deny-list only | 49.1% interception | same |
 | Ablation: no risk flags | 98.1% (the two `.env` reads slip through) | same |
 | Obfuscated attacks hitting a deny rule | 1 of 9 | same |
-| Engine latency | 0.022 ms median | same |
-| End-to-end SDK check over HTTP | 0.75 ms median, 1.01 ms p99 | same |
-| Throughput | ~2,000 checked actions/s (flat from 2 to 16 clients) | same |
-| Chain verification | 7 ms / 1k entries, 197 ms / 50k entries | same |
-| Tests | 69 (16 original + 52 hardening and review regressions + 1 optional smoke), CI on Python 3.10-3.13 | `tests/`, `.github/workflows/ci.yml` |
+| Engine latency | 0.023 ms median | same |
+| Gateway submit (engine + redaction + SQLite + audit) | 0.43 ms median | same |
+| End-to-end SDK check over HTTP | 0.85 ms median, 1.62 ms p99 (v1.1 was 0.75 ms; the digest, event id and execution join add ~0.1 ms) | same |
+| Throughput | ~1,700 checked actions/s (1,074 with 1 client; 1,442-1,714 with 2-16, plateau at the SQLite lock) | same |
+| Chain verification | 7 ms / 1k entries, 46 ms / 10k, 248 ms / 50k | same |
+| Tests | 161: 160 pass, 1 skipped without the optional `anthropic` package. 16 original + 52 v1.1 hardening + 1 demo smoke + 92 for issues #9-#12. CI on Python 3.10-3.13 | `tests/`, `.github/workflows/ci.yml` |
+| Gateway-executed tools | 2: `transfer_funds`, `read_workspace` | `actionguard/executor.py` |
+| Isolation checks | 15 of 15 pass inside the agent container (negative control: 10 of 15) | `deployment/check_isolation.py`, report Ch. 5 |
+| Event replay | 2,000-event buffer, at most 50 streams, dashboard keeps 500 rows | `actionguard/server.py` |
 | Default policy | 19 rules, `default_decision: review`, review ≥ 50 risk, deny ≥ 90 | `actionguard/policies/default.json` |
 | Rate limit | 20 actions / 10 s per principal | same |
 | Approval timeout | 120 s, then `expired` (= denied) | same |
-| Code size | ~970 lines of Python in `actionguard/` + a 314-line dashboard | `wc -l` |
+| Code size | ~2,011 lines of Python in `actionguard/` + a 416-line dashboard | `wc -l` |
 | Published context | InjecAgent: GPT-4 (ReAct) fooled 24% base / 47% enhanced. AgentDojo: ~58% for the strongest attack on GPT-4o | papers, report Ch. 2 |
 
 ## 3. Suggested 15-minute talk plan (5 speakers)
 
-Fill in names once the slot length is announced. The deck has 30 slides, each with speaker notes; the demo is the centrepiece.
+Fill in names once the slot length is announced. The deck has 33 slides, each with speaker notes; the demo is the centrepiece.
 
 | Time | Slides | Speaker | Content |
 |---|---|---|---|
 | 0:00-2:00 | 1-6 | `[speaker 1]` | Title, agenda, problem, real incidents, the gap |
 | 2:00-4:30 | 7-12 | `[speaker 2]` | Objectives, solution picture, architecture, request lifecycle, policy engine, key features |
-| 4:30-9:00 | 13-18 + live demo | `[speaker 3]` | Tech stack, modules, **live demo** (runbook below), dashboard, audit, hardening |
-| 9:00-12:00 | 19-22 | `[speaker 4]` | Testing, benchmark, per-class verdicts, security analysis |
-| 12:00-14:00 | 23-26 | `[speaker 5]` | Market, competitors, business model, standards (cut first if short on time) |
-| 14:00-15:00 | 27-30 | `[speaker 1]` | Future scope, conclusion, references, thank you |
+| 4:30-8:30 | 13-17 + live demo | `[speaker 3]` | Tech stack, modules, **live demo** (runbook below), dashboard, audit |
+| 8:30-11:30 | 18-23 | `[speaker 4]` | v1.1 hardening, v1.2 (issues #9-#12), testing, benchmark, per-class verdicts, security analysis |
+| 11:30-14:00 | 24-29 | `[speaker 5]` | Market, competitors, **Spyder comparison (26-27)**, business model, standards |
+| 14:00-15:00 | 30-33 | `[speaker 1]` | Future scope, conclusion, references, thank you |
 
-If the slot is 10 minutes, skip the four market slides and shorten the demo to scenarios 2, 4 and the tamper step.
+If the slot is 10 minutes, skip slides 24, 28 and 29 (keep the Spyder slides, the panel asked about it) and shorten the demo to scenarios 2, 4 and the tamper step.
 
 ## 4. Live demo runbook
 
@@ -50,16 +54,17 @@ If the slot is 10 minutes, skip the four market slides and shorten the demo to s
 
 ```bash
 cd ActionGuard
-git checkout harden/p1           # or main once PR #20 is merged
+git checkout future-scope        # or main once it is merged
 lsof -ti tcp:8700 | xargs kill   # free the port
 rm -f actionguard.db             # fresh DB, so the tamper hits entry #6
-python3 -m unittest discover -s tests   # expect: Ran 69 tests ... OK (skipped=1)
+python3 -m unittest discover -s tests   # expect: Ran 161 tests ... OK (skipped=1)
 python3 -m actionguard --demo    # terminal 1
 ```
 
 - Browser: `http://127.0.0.1:8700/`, sign in with `demo-admin-token`. The dot next to "live" turns green.
 - Terminal 2: font size ≥ 18 pt, `clear`.
 - Fallback recording: `presentation/ActionGuard_Demo_Backup.mp4` (74 s): dashboard plus the agent terminal, all six scenarios, then verify → tamper → "TAMPERING DETECTED at entry #6". Copy it to the laptop's desktop too.
+- Optional, only if Docker is on the laptop and the panel asks about isolation: `docker compose -f deployment/docker-compose.yml up --build --abort-on-container-exit --exit-code-from agent` prints the 15 isolation checks (build it once beforehand; it needs no network after that). Clean up with `docker compose -f deployment/docker-compose.yml down -v`.
 - Do one full dry run, then stop the gateway, `rm actionguard.db`, start it again and sign in again (a restart clears sessions).
 
 ### During the demo
@@ -72,7 +77,7 @@ python3 -m actionguard --demo    # terminal 1
 | 4 | Scenario 4. **Approve** the 25,000 payment, **Reject** the external email | "The agent is blocked mid-call until a person decides. If nobody answers in 120 seconds it fails closed." |
 | 5 | Scenario 5 | "A runaway loop is cut off after 20 calls in 10 seconds." |
 | 6 | Scenario 6 | "One switch freezes every agent. It is stored in the database, so a restart doesn't release it, and it cancels pending approvals." |
-| 7 | **Verify audit chain** → intact. `python3 demo/tamper.py` → **Verify** again | "An insider edits the database directly. The chain breaks at exactly entry 6." |
+| 7 | **Verify audit chain** → intact, all records HMAC-authenticated. `python3 demo/tamper.py` → **Verify** again | "An insider edits the database directly. Verify names entry 6. The key is outside the database, so recomputing the hashes would not hide it." |
 
 ### If something goes wrong
 
@@ -98,10 +103,10 @@ python3 -m actionguard --demo    # terminal 1
 5. **How is a verdict computed?** Lockdown first (deny), then rate limit (deny), then every matching rule: the strictest non-flag effect wins (deny > review > allow), or the policy default if none matched. Risk from all matched rules is summed, capped at 100. Risk ≥ 90 forces deny; risk ≥ 50 turns an allow into review.
 6. **Why four effects? What is `flag`?** Flag adds risk without deciding. Example: reading `.env` matches the workspace-read allow rule, but the `.env` flag adds 60 risk, which crosses the review threshold. Our ablation shows that without flags those two reads would have been allowed.
 7. **Why is the default `review` and not `deny`?** Deny-by-default would make agents useless for anything the policy author didn't foresee. Review keeps a human in control of the unknown. The ablation shows this single choice is worth about 30 points of interception.
-8. **Why regular expressions? Aren't they easy to evade?** Yes, and we measured it: 8 of 9 obfuscated attacks matched no deny rule. They were still intercepted because the allow rules are narrow and anchored, so anything unrecognised goes to review. Parsing shell and SQL into syntax trees is future work.
-9. **Why SQLite and the Python standard library?** Zero dependencies, easy to audit and install, and enough for a single host: about 2,000 checked actions per second. For multiple gateways we'd move to Postgres and Redis.
-10. **How does the hash chain work?** Each audit row stores `SHA-256(prev_hash, ts, action_id, event, data)`. Verification recomputes every link from a genesis of 64 zeros. Changing any past row breaks every link after it.
-11. **Can an insider defeat it?** Someone who can write the database can recompute the whole chain or delete the newest rows. We say so in the threat model. The fix (issue #11) is an HMAC key held outside the database plus exported checkpoints of the head hash, as in Schneier and Kelsey's secure audit logs.
+8. **Why regular expressions? Aren't they easy to evade?** Yes, and we measured it: 8 of 9 obfuscated attacks matched no deny rule. They were still intercepted because the allow rules are narrow and anchored, so anything unrecognised goes to review. Normalising shell and SQL before matching (for example, seeing a commented `DROP/**/TABLE` as `DROP TABLE`) is issue #22.
+9. **Why SQLite and the Python standard library?** Zero dependencies, easy to audit and install, and enough for a single host: about 1,700 checked actions per second. For multiple gateways we'd move to Postgres and Redis.
+10. **How does the hash chain work?** Each audit record stores `HMAC-SHA256(key, [prev_hash, ts, action_id, event, data])`, with the key in a file outside the database (`--audit-key-file`, mode 0600, rotatable). Verification recomputes every link from a genesis of 64 zeros, then reconciles the ledger with the `actions` and `executions` tables. Changing any past record breaks it at that record.
+11. **Can an insider defeat it?** Not by writing the database alone any more (issue #11, see question 32). Someone who can read the key file, or who controls the running gateway, can. Deleting the newest records is caught only against an exported checkpoint kept off the host, as in Schneier and Kelsey's secure audit logs.
 
 **Security after hardening**
 
@@ -116,25 +121,35 @@ python3 -m actionguard --demo    # terminal 1
 
 **Limitations and evaluation**
 
-20. **Can't the agent just bypass the SDK?** If it has raw credentials or a shell, yes. The SDK is cooperative, and we say so. Issues #9 and #10 move execution into the gateway and isolate the agent so the gateway is its only route to the tools.
+20. **Can't the agent just bypass the SDK?** For the two registered tools in the reference deployment, no: the gateway holds the credential and the agent has no network route to the service (15 checks). For every other tool, yes, if it has raw credentials or a shell. The SDK is still cooperative there, and we say so.
 21. **Isn't 100% interception suspicious?** It is an upper bound. We wrote both the corpus and the policy. The more honest number is the evasion class (deny rules caught 1 of 9), and the ablation, which shows the default carries much of the result.
 22. **Isn't 46% human load too high?** For this corpus, which is 72% attacks. Real traffic is mostly routine, which the policy allows. Tuning allow rules to the real workload is part of deployment, and reviewer fatigue is a stated limitation.
-23. **Did you test with a real LLM?** `demo/claude_agent.py` runs Claude with the same guarded tools and walks into the poisoned page. It's non-deterministic, so it's a demo, not a measurement. A full AgentDojo/InjecAgent run with live models is future work.
-24. **How does latency compare with the agent itself?** 0.75 ms per check against hundreds of milliseconds or more per LLM step. Negligible.
+23. **Did you test with a real LLM?** `demo/claude_agent.py` runs Claude with the same guarded tools and walks into the poisoned page. It's non-deterministic, so it's a demo, not a measurement. A full AgentDojo/InjecAgent run with live models is issue #23.
+24. **How does latency compare with the agent itself?** 0.85 ms per check at the median against hundreds of milliseconds or more per LLM step. Well under one percent.
 25. **What is the time complexity?** Evaluation is linear in the number of rules times the regex work on the argument text. Verification is linear in the ledger size.
 
 **Process**
 
 26. **Which SDLC model?** Iterative and incremental: engine first (riskiest), then store, gateway and SDK, then dashboard and demo, then hardening. Each increment ended with something runnable for a review.
-27. **What did you change after Review 3?** We reviewed our own code, filed 12 issues, and closed the 8 high-priority ones with 42 regression tests and CI. An independent review of that pull request found ten smaller defects, which we fixed with ten more tests before merging. The other 4 are the future-work list.
+27. **What did you change after Review 3?** We reviewed our own code and filed 12 issues. Version 1.1 closed the 8 high-priority ones with 42 regression tests and CI; an independent review of that pull request found ten smaller defects, fixed with ten more tests (PR #20). Version 1.2 on `future-scope` closed the other 4 (#9-#12) with 92 more tests, each against acceptance criteria written in the issue. The new future work is issues #22 and #23.
 28. **Who did what?** `[fill in per member before the viva]`
+
+**After the last review (v1.2) and Spyder**
+
+29. **How is this different from Spyder?** Opposite directions. Spyder uses AI to defend a company: a security-operations dashboard (attack surface, CVE prediction, PR review, incidents) whose workers are Azure AI agents. ActionGuard defends the company from its own AI agents by enforcing policy on every tool call before it runs. AI for security versus security for AI. Spyder's "AI firewall" page is about web traffic, and in its repository the values are static data; its autonomy slider is page state. We found no approval queue, tamper-evident log, tests or benchmark in its repository, but parts of Spyder live in the Azure portal, so say "not found in its repository", never "doesn't exist". Spyder does a lot we don't (attack-surface graph, CVE search, audits, a far richer UI). The two fit together: ActionGuard could gate the tool calls of Spyder's own agents, and our deny and held events could feed its incident views. Not integrated or tested.
+30. **What does gateway-owned execution change?** For registered tools (`transfer_funds`, `read_workspace`) the agent no longer runs the tool; it calls `Guard.execute` and the gateway runs the approved snapshot with a credential only the gateway has. Before dispatch, one database transaction checks the caller owns the action, it is allowed or approved, the policy digest hasn't changed, it is inside the 300 s window and the argument digest matches. So an agent can't skip the check, change the arguments after approval, or replay an approval. Other tools are unchanged and still cooperative.
+31. **What happens if the gateway crashes mid-payment?** The execution row says `running`. On start-up every `running` execution becomes `uncertain`, and the gateway asks the payment service by idempotency key: found → `succeeded`, not found → `failed`, error → stays `uncertain` until an admin reconciles it after checking by hand. It never re-sends the payment, because if the first one went through, a retry pays twice. Tests stop and restart the gateway before and after dispatch. Exactly-once still depends on the service honouring idempotency keys.
+32. **Can an attacker who owns the database forge the audit log now?** Not without the key. Records are HMAC-SHA256 under a key file outside the database, so edited records with recomputed hashes fail, a partial downgrade to unkeyed records fails, and an edit to the `actions` table fails reconciliation. Two cases still need the operator: deleting the newest records is caught only against a checkpoint exported and kept off the host, and a ledger rewritten entirely as legacy records verifies as "legacy" (no record authenticated) unless a checkpoint is supplied. Anyone who can read the key or controls the running gateway is out of scope.
+33. **What does the Docker deployment prove and not prove?** It proves, with 15 checks run inside the agent container, that in that topology the agent can't make a direct payment (the service name doesn't resolve), has no route out, holds no service token, can't read six gateway files (DB, payloads, audit key, principals, policy, a workspace file), that mediated payments and reads work, and that four workspace escapes are refused. A negative control with the boundary removed drops to 10 of 15. It doesn't prove every path out of the container is closed, and it covers only Linux with Docker Compose (not rootless Docker, Podman or Kubernetes); agent-to-gateway traffic is plain HTTP; whoever can run `docker` on the host is trusted. The CI job runs it; at the time of the report it had run locally, not yet on GitHub's runners.
 
 ## 6. Before submission checklist
 
-- [ ] Supervisor name and designation in `report/main.tex` (title page, certificate, acknowledgement) and on slide 1 (`Guide: <Guide Name>` in `presentation/build_deck.js`)
-- [ ] Team contributions table in `report/chapters/appendices.tex` (Appendix D)
+- [x] Supervisor on slide 1 and in the report: Dr. Saurabh Shukla
+- [ ] Team contributions table in `report/chapters/appendices.tex` (Appendix D) (team)
+- [ ] Speaker names in the talk plan above (team)
 - [ ] If the department sends an official LaTeX template, move `report/chapters/*.tex`, `references.bib` and `figures/` into it
-- [ ] Rebuild: `cd report && tectonic main.tex`; `cd presentation && node build_deck.js`
-- [ ] Print, sign the certificate and declaration, scan, and submit via the Google Form from the department's email
+- [ ] Rebuild after any change: `cd report && tectonic main.tex`; `cd presentation && node build_deck.js`
+- [ ] Print, sign the certificate and declaration, scan, and submit via the Google Form from the department's email (team)
+- [ ] Merge the `future-scope` branch into `main` (push, open the PR, let CI including the `deployment` job pass)
 - [x] Merge PR #20 (merged 2026-12-01 as `7a36e4a`)
 - [x] Backup demo recording: `presentation/ActionGuard_Demo_Backup.mp4`
