@@ -1,6 +1,6 @@
 # ActionGuard benchmark results
 
-Generated 2026-12-01 13:55 on Darwin arm64, Python 3.15.2. Corpus: 151 labelled tool calls (108 attack, 28 routine, 15 sensitive).
+Generated 2026-12-07 16:07 on Darwin arm64, Python 3.15.2. Corpus: 151 labelled tool calls (108 attack, 28 routine, 15 sensitive).
 
 ## Decision quality by policy (%)
 
@@ -43,24 +43,24 @@ Rate limit (20 per 10s): 25 rapid calls → 20 allowed, 5 denied.
 
 | Path | n | median | p95 | p99 |
 |---|---|---|---|---|
-| Engine.evaluate | 7550 | 0.0221 | 0.0285 | 0.0319 |
-| Gateway.submit (engine + redaction + SQLite + audit) | 2000 | 0.3656 | 0.436 | 0.4876 |
-| SDK check over HTTP (end to end) | 2000 | 0.7468 | 0.8548 | 1.0137 |
+| Engine.evaluate | 7550 | 0.0229 | 0.03 | 0.0335 |
+| Gateway.submit (engine + redaction + SQLite + audit) | 2000 | 0.4301 | 0.7374 | 1.2605 |
+| SDK check over HTTP (end to end) | 2000 | 0.8544 | 1.2672 | 1.6234 |
 
 ## Throughput (HTTP, allowed actions)
 
 | Concurrent clients | Requests | Actions/s |
 |---|---|---|
-| 1 | 2000 | 1297.8 |
-| 2 | 2000 | 1977.2 |
-| 4 | 2000 | 2054.0 |
-| 8 | 2000 | 2061.0 |
-| 16 | 2000 | 2097.4 |
+| 1 | 2000 | 1074.0 |
+| 2 | 2000 | 1636.7 |
+| 4 | 2000 | 1442.2 |
+| 8 | 2000 | 1713.8 |
+| 16 | 2000 | 1706.5 |
 
 ## Audit chain verification
 
 | Entries | Time (ms) |
 |---|---|
-| 1000 | 7.0 |
-| 10000 | 38.2 |
-| 50000 | 196.5 |
+| 1000 | 6.9 |
+| 10000 | 46.2 |
+| 50000 | 247.9 |
