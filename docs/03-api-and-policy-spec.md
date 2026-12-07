@@ -16,6 +16,8 @@ Every request except `GET /`, `GET /v1/health` and `POST /v1/session` needs a cr
 | `GET /v1/actions/{id}` | own actions (others: 404) | any | any |
 | `GET /v1/actions?status=&limit=&before=&agent=` | own actions only | any | any |
 | `GET /v1/stats`, `/v1/policy`, `/v1/audit/verify`, `/v1/events` | 403 | yes | yes |
+| `POST /v1/audit/verify` (with a checkpoint) | 403 | yes | yes |
+| `GET /v1/audit/checkpoint` | 403 | 403 | yes |
 | `POST /v1/actions/{id}/approve` \| `/reject` | 403 | yes | yes |
 | `POST /v1/lockdown`, `/v1/policy/reload`, `/v1/principals/reload` | 403 | 403 | yes |
 | `GET /v1/me` | yes | yes | yes |
@@ -51,6 +53,130 @@ The default policy (`acme-default-v2`) no longer allows: test runners and shell 
 ### 0.6 SDK
 
 `Guard(agent, url, token=None, poll_seconds=1.0, max_wait=300.0, on_pending=None)`; `token` defaults to env `ACTIONGUARD_TOKEN`. Responses are validated (object, integer `id`, known `status`, matching `tool`, `agent` and, while polling, `id`); anything else raises `Blocked` with status `invalid-response` and does not echo the response. Waiting stops after `max_wait` (`approval-timeout`) or `guard.cancel()` (`cancelled`). `@protect` takes a JSON snapshot of the bound arguments, checks it, and calls the function with a fresh copy of that snapshot, supporting positional-only, keyword-only, `*args` and `**kwargs`. Async and generator functions are rejected with `TypeError`.
+
+### 0.7 Gateway-owned execution (issue #9, after 1.1)
+
+Tools in the gateway's registry are executed by the gateway with its own downstream credential (design:
+[architecture §13](02-architecture.md#13-gateway-owned-execution-issue-9)). Two tools can be registered:
+`transfer_funds` (`amount: number`, `to_account: string` required; `memo: string` optional), enabled by
+starting the gateway with `--payment-service URL` and the token in env `ACTIONGUARD_PAYMENT_TOKEN` (the
+gateway refuses to start with the flag and no token, or with a token that is not printable or has surrounding
+whitespace); and `read_workspace` (`path: string` required), enabled with `--workspace DIR` (issue #10,
+[architecture §14](02-architecture.md#14-isolated-reference-deployment-and-workspace-reads-issue-10)).
+`read_workspace` returns `{path, content, size, truncated}`; `content` passes through the same redaction as any
+execution result, so for a file that contains a secret `content` is masked and its length need not match
+`size` (the byte count read). Unregistered tools behave as before.
+
+- `POST /v1/actions` for a registered tool validates `args` against its schema: unknown or missing keys,
+  wrong types (booleans are not numbers) or strings over 10,000 characters → `400`, nothing recorded.
+- Every action record gains `execution` (`null` or the execution state).
+- `args_digest` is sha256 of the canonical JSON of the original arguments (sorted keys, separators `,` `:`).
+  It is an unsalted hash of unredacted data, so it is stored in the database, payload store and audit but
+  returned only to the owning agent, in its execution record; action records and events never carry it.
+
+**`POST /v1/actions/{id}/execute`** (agent role only: reviewer/admin → `403`; another agent's action → `404`)
+
+| Field | Type | Required | Constraint |
+|---|---|---|---|
+| `idempotency_key` | string | yes | `^[A-Za-z0-9_.:-]{1,128}$`, scoped to the agent |
+| `args_digest` | string | no | 64 lowercase hex, computed by the agent; must equal the gateway's digest |
+
+| Code | Body |
+|---|---|
+| 200 | Execution record (below). A repeated key returns the existing record and dispatches nothing; it may still be `running`, so poll |
+| 400 | Bad key or digest format, or `tool is not executed by the gateway` |
+| 409 | `not executable: status <s>` / `lockdown is on` / `policy changed since authorization; resubmit` / `authorization expired` (older than 300 s: `ts` for allowed, `decided_at` for approved) / `already claimed` (another key) / `idempotency key already used for another action` / `argument snapshot mismatch` |
+
+Execution record: `{"action_id", "state", "idempotency_key", "started", "finished", "result", "error",
+"args_digest", "policy_digest"}`. `state` is `running`, `succeeded`, `failed` (definitely not done: 4xx,
+connection refused, or a startup lookup found nothing) or `uncertain` (timeout, 5xx, crash; the gateway never
+retries). `result` is redacted with the policy's `redact_fields`. A result over 64 KiB of JSON is returned in full
+only by the `execute` call; the stored record (and later reads) keep `{"result_omitted", "result_bytes",
+"result_digest"}`. `args_digest` is present only for the owning agent.
+
+**`GET /v1/actions/{id}/execution`**: owner agent or reviewer+; `200` execution record, `404` if the action
+is not visible or has no execution.
+
+**`POST /v1/actions/{id}/reconcile`** (admin): body `{"state": "succeeded" | "failed", "note": str}` resolves
+an `uncertain` execution after checking the downstream system by hand. `200` execution record; `409` if the
+action has no uncertain execution; `400` for a bad body. Audited as `execution_reconciled` with `by`.
+
+Audit events: `execution_started {by, idempotency_key, policy_digest, args_digest}`, `execution_succeeded`,
+`execution_failed`, `execution_uncertain` and `execution_reconciled`, each with `policy_digest`,
+`args_digest` and, where relevant, `error`, `result_digest`, `reason`, `by`, `state`, `note`. Every
+transition also publishes an `action` event on `/v1/events`.
+
+**SDK** `Guard.execute(tool, **args)`: snapshots the arguments, runs the usual check and approval wait,
+then `POST`s `/execute` with a fresh `uuid4().hex` key and the local `args_digest`. A network error on that
+`POST` is retried once with the same key. While `running` it polls `/execution` every `poll_seconds` up to
+`max_wait`. Returns `result` on `succeeded`; otherwise raises `Blocked` with status `execution-failed`,
+`execution-uncertain` or `execution-timeout`. A network error or 5xx on the `POST` (after the one same-key
+retry) or while polling a `running` execution also gives `execution-uncertain` (the gateway may have run it;
+check `GET /v1/actions/{id}/execution`). `guard.cancel()` stops the poll with status `cancelled`.
+
+### 0.8 Authenticated audit records and checkpoints (issue #11, after 1.1)
+
+**Key file**, kept outside SQLite, mode 0600, readable only by the gateway's user:
+`{"current": "k2", "keys": {"k1": "<64 hex>", "k2": "<64 hex>"}}`. `python -m actionguard --gen-audit-key PATH`
+creates it, or rotates it if it exists (adds `k<n+1>`, makes it current, keeps the old keys so older records
+still verify). Start the gateway with `--audit-key-file PATH`; `--demo` without that flag uses `<db>.auditkey`
+and creates it if missing. Without a key the gateway prints a warning and writes legacy records.
+
+**Record versions** (`audit.v`, `audit.key_id`): `v=1` (legacy) `hash = SHA-256(json[prev_hash, ts, action_id,
+event, data])`; `v=2` `hash = HMAC-SHA256(key[key_id], same payload)`. The `prev_hash` link is the same in both,
+so a ledger may start with v1 records and continue with v2 ones. Databases from before #11 gain the two
+columns on start; their records are v1. A v1 record after a v2 one is a downgrade and fails verification.
+
+**Checkpoint** (`GET /v1/audit/checkpoint`, admin; `400 {"error": "audit key not configured"}` without a key):
+`{"version": 2, "seq": 47, "head": "<hash of record 47>", "ts": 1796636087.49, "key_id": "k2", "mac": "<hex>"}`,
+`mac = HMAC-SHA256(key[key_id], json.dumps([seq, head, ts]))`. Store it where the gateway host cannot write
+(user manual §2). On an empty ledger `seq` is 0 and `head` is 64 zeros.
+
+**Verification** (`GET /v1/audit/verify`, or `POST /v1/audit/verify` with `{"checkpoint": {...}}`, reviewer)
+returns:
+
+| Field | Meaning |
+|---|---|
+| `ok` | `true` only if the chain, the checkpoint (when supplied) and the reconciliation all pass |
+| `checked`, `head`, `head_seq` | records verified, and the hash and `seq` of the last one verified |
+| `authenticated`, `legacy` | how many verified records are v2 (HMAC) and v1 (hash only) |
+| `broken_at`, `reason` | on a chain failure: the first bad `seq` and why (unknown key id, MAC or hash mismatch, broken link, downgrade); `reason` also names a checkpoint or reconciliation failure |
+| `checkpoint` | `not_supplied`; `ok` (the record at `seq` exists with hash `head`); `mismatch` (it is missing or different: records covered by the checkpoint were deleted or changed); `invalid` (bad MAC, unknown key, or malformed; `ok` is false) |
+| `reconciliation` | `{"ok", "mismatches": [{"action_id", "field": "status" \| "execution", "ledger", "table"}]}`: each action's audit events are replayed (`evaluated` → allowed/denied/pending, then `approved`/`rejected`/`expired`/`revoked`; `execution_started` → running, `execution_succeeded`/`failed`/`uncertain`, `execution_reconciled` → its `state`) and compared with `actions.status` and `executions.state` |
+| `guarantee` | one sentence stating what was proven and what was not, e.g. "2 records authenticated with HMAC; 3 legacy records only hash-chained, so anyone able to write the database could have rewritten them; no checkpoint supplied, so deletion of the newest records cannot be detected." |
+
+The response never carries audit data or keys. The same checks run offline:
+`python -m actionguard.audit checkpoint --db DB --audit-key-file K` prints a checkpoint, and
+`python -m actionguard.audit verify --db DB [--audit-key-file K] [--checkpoint FILE]` prints the result and
+exits 0 if `ok`, else 1. For a large ledger, run it against a copy (`sqlite3 DB ".backup copy.db"`) so the read
+does not hold up the live gateway.
+
+### 0.9 Ordered, resumable live events (issue #12, after 1.1)
+
+- **Event ids.** Every SSE message now has an `id:` line (§3). Ids strictly increase. They start at the
+  gateway's start time in microseconds, so an id from before a restart is never mistaken for a current one.
+  The last 2,000 events (`EVENT_BUFFER`) are kept in memory for replay.
+- **Snapshot cursor.** `GET /v1/actions` (reviewers and admins) and `GET /v1/stats` return the header
+  `X-Event-Cursor: <id>`, the latest event id read *before* the query runs. Everything that happens during or
+  after the query has a larger id. The response body is unchanged: `/v1/actions` is still a JSON array.
+- **Resume.** `GET /v1/events?since=<id>`, or the `Last-Event-ID` header (the header wins; browsers send it
+  on their own reconnects), first replays every buffered event with a larger id, then continues live. The
+  replay and the live queue start from the same point, so no event is lost or repeated between them. Each
+  replayed event is checked like a live one: the caller's credential is re-checked before every send, and
+  the events carry the same redacted action records (never `args_digest` or credentials). A non-integer
+  cursor gives `400`.
+- **Resync.** If the cursor is older than the buffer (`< oldest buffered id − 1`) or newer than the latest id
+  (for example from before a restart), the first message is `id: <latest>` + `data: {"type": "resync"}`.
+  The client must reload its snapshot and reconnect from the new cursor.
+- **Bounded resources.** Each stream has a queue of 1,000 events (`SUBSCRIBER_QUEUE`). A stream that falls
+  that far behind is dropped without blocking the agent that triggered the event. The server sends what was
+  already queued, then closes the stream, and the client resumes with `Last-Event-ID`. A client that stops
+  reading for 60 s is disconnected. At most 50 streams (`MAX_SUBSCRIBERS`) are open at once; the next
+  `GET /v1/events` gets `503 {"error": "too many live streams (limit 50)"}`.
+- **Client protocol** (what the dashboard does): load `/v1/actions` and keep its `X-Event-Cursor`; load every
+  pending action with `status=pending&limit=200`, then `before=<lowest id>` until a page is shorter than 200;
+  then open `EventSource("/v1/events?since=<cursor>")`. Apply events idempotently: a decided action never
+  goes back to `pending`, and an execution only moves `running` → `uncertain` → `succeeded`/`failed`.
 
 ## 1. Conventions
 
@@ -116,6 +242,8 @@ Example (`read_file` of `.env` from demo scenario 2, as returned on submission; 
 | 11 | GET | `/v1/health` | none | 200 |
 | 12 | GET | `/v1/events` | none | 200 (stream) |
 | 13 | GET | `/` | none | 200 (HTML dashboard) |
+| 14 | POST | `/v1/audit/verify` | reviewer | 200 |
+| 15 | GET | `/v1/audit/checkpoint` | admin | 200, or 400 without an audit key |
 
 Any other `GET` path returns `404 {"error":"not found"}`. Any other `POST` path returns `401` without a valid admin token and `404` with one, because the admin check runs before the final route match.
 
@@ -157,10 +285,11 @@ curl -s http://127.0.0.1:8700/v1/actions/7
 ```
 
 ### 2.3 `GET /v1/actions`: list actions
-Optional query parameter `status` (one of the six statuses). Returns a JSON array of action records, **newest first, at most 200**. An unrecognised status returns `[]`.
+Optional query parameters: `status` (one of the statuses; anything else is `400`), `limit` (1–1000, default 200), `before` (only ids below it, for paging) and `agent` (reviewers only; agents always see only their own). Returns a JSON array of action records, **newest first**. For reviewers and admins the `X-Event-Cursor` header holds the latest event id read before the query (§0.9). To list every pending action, page with `before=<lowest id of the previous page>` until a page is shorter than `limit`.
 
 ```bash
-curl -s 'http://127.0.0.1:8700/v1/actions?status=pending'
+curl -s 'http://127.0.0.1:8700/v1/actions?status=pending&limit=200'
+curl -s 'http://127.0.0.1:8700/v1/actions?status=pending&limit=200&before=118'
 ```
 
 ### 2.4 `POST /v1/actions/{id}/approve` and `POST /v1/actions/{id}/reject`: human decision
@@ -220,39 +349,44 @@ Side effects: audit event `policy_reloaded` with `{"by", "policy"}`, and an SSE 
 {"total": 42, "allowed": 28, "denied": 11, "pending": 0, "approved": 1,
  "rejected": 2, "expired": 0, "avg_risk": 29.3, "agents": 4, "lockdown": false}
 ```
-(Real output after running all six demo scenarios with `--auto`.) `avg_risk` is the mean `risk` over all actions, rounded to one decimal. `agents` is the number of distinct agent names.
+(Real output after running all six demo scenarios with `--auto`.) Also returns the `X-Event-Cursor` header (§0.9). `avg_risk` is the mean `risk` over all actions, rounded to one decimal. `agents` is the number of distinct agent names.
 
 ### 2.8 `GET /v1/policy`
 Returns the active policy JSON exactly as loaded (`Policy.raw`).
 
 ### 2.9 `GET /v1/audit/verify`
 
-| Outcome | Body |
+| Outcome | Body (abridged; all fields in §0.8) |
 |---|---|
-| Intact | `{"ok": true, "checked": 47, "head": "3c0931...9671512"}` |
-| Broken | `{"ok": false, "broken_at": 6, "checked": 5}`: `broken_at` is the `seq` of the first bad record, and `checked` is the number of good records before it |
+| Intact | `{"ok": true, "checked": 47, "head": "3c0931...9671512", "authenticated": 47, "legacy": 0, "checkpoint": "not_supplied", "guarantee": "..."}` |
+| Broken | `{"ok": false, "broken_at": 6, "checked": 5, "reason": "record #6: MAC mismatch (record changed)", ...}`: `broken_at` is the `seq` of the first bad record, and `checked` is the number of good records before it |
+
+`POST /v1/audit/verify` with `{"checkpoint": {...}}` also checks the ledger against that checkpoint.
 
 ### 2.10 `GET /v1/health`
 `{"ok": true, "lockdown": false}`. The demo runner uses it to check that the gateway is up.
 
 ### 2.11 `GET /v1/events`: server-sent events
-See §3.
+Reviewer or admin. Optional `?since=<event id>` or `Last-Event-ID` header to resume (§0.9). `503` when 50 streams are already open. See §3.
 
 ### 2.12 `GET /`
-Serves `actionguard/dashboard.html`. Open it as `/?token=<admin token>` so the page can send the admin header.
+Serves `actionguard/dashboard.html`. Sign in with a reviewer or admin token; the page then uses an HttpOnly session cookie (writes also send the `X-ActionGuard-CSRF` header).
 
 ---
 
 ## 3. SSE event format
 
-`Content-Type: text/event-stream`, `Cache-Control: no-cache`. Each message is a single `data:` line holding a JSON object with `type` and `data`, followed by a blank line. After 15 s with no message, the server sends a comment line `: keepalive` (and runs expiry).
+`Content-Type: text/event-stream`, `Cache-Control: no-cache`. Each message is an `id:` line with the event id, a single `data:` line holding a JSON object with `type` and `data`, and a blank line. Clients that read only `data:` lines keep working. After 15 s with no message, the server sends a comment line `: keepalive`.
 
 ```text
-data: {"type": "action", "data": {"id": 8, "agent": "research-bot", "tool": "http_request", "status": "denied", "risk": 100, ...}}
+id: 1796636087490001
+data: {"type": "action", "data": {"id": 8, "agent": "research-bot", "tool": "http_request", "status": "denied", "risk": 100, "execution": null, ...}}
 
+id: 1796636087490002
 data: {"type": "lockdown", "data": {"enabled": true}}
 
-data: {"type": "policy", "data": {"name": "acme-default-v1"}}
+id: 1796636087490003
+data: {"type": "policy", "data": {"name": "acme-default-v1", "digest": "..."}}
 
 : keepalive
 
@@ -260,14 +394,17 @@ data: {"type": "policy", "data": {"name": "acme-default-v1"}}
 
 | `type` | Emitted when | `data` |
 |---|---|---|
-| `action` | An action is submitted, approved, rejected or expired | Full action record |
+| `action` | An action is submitted, approved, rejected, expired or revoked, or its execution changes state | Full (redacted) action record |
 | `lockdown` | Kill switch toggled | `{"enabled": bool}` |
-| `policy` | Policy reloaded successfully | `{"name": str}` |
+| `policy` | Policy reloaded successfully | `{"name": str, "digest": str}` |
+| `resync` | Only as the first message, when the resume cursor is too old or unknown | none: reload the snapshot |
 
 Client example (browser):
 ```js
-const es = new EventSource("/v1/events");
-es.onmessage = e => { const m = JSON.parse(e.data); console.log(m.type, m.data); };
+const r = await fetch("/v1/actions");
+const snapshot = await r.json(), cursor = r.headers.get("X-Event-Cursor");
+const es = new EventSource(`/v1/events?since=${cursor}`);  // reconnects resend Last-Event-ID by themselves
+es.onmessage = e => { const m = JSON.parse(e.data); if (m.type === "resync") location.reload(); };
 ```
 
 ---

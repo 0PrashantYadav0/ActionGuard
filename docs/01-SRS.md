@@ -2,11 +2,13 @@
 
 > **Version 1.1 (December 2026):** the P1 hardening work (issues #1–#8) added per-principal credentials and roles, a persisted kill switch, approval deadlines enforced inside the database update, full policy validation with a policy digest, argument redaction, a conservative default policy with a separate demo policy, a hardened SDK, and packaging with CI. Behaviour that differs from this document is specified in [API spec §0](03-api-and-policy-spec.md#0-changes-in-11-hardening-issues-18) and [threat model §5](04-threat-model.md). Paths: the dashboard is now `actionguard/dashboard.html` and policies are in `actionguard/policies/`.
 
+> **After 1.1 (December 2026):** issues #9 to #12 are implemented and specified here as FR-22 to FR-25, with FR-14 to FR-16 updated: gateway-owned execution of registered tools (#9), an isolated reference deployment with a workspace-read adapter (#10), HMAC-authenticated audit records with checkpoints and reconciliation (#11), and resumable live events (#12). Open future work is tracked as issues #22 (semantic parsing of shell and SQL arguments) and #23 (live-model evaluation).
+
 **Project:** ActionGuard, an execution firewall for AI agents
 **Version:** 1.0 (matches `actionguard.__version__ = "1.0.0"`)
 **Standard followed:** IEEE Std 830-1998 structure, with ISO/IEC/IEEE 29148:2018 requirement attributes
 **Prepared by:** Prashant Kumar Yadav, Dishant Garg, Gagan Mishra, Gaurav Ghodinde, Pranay Naman Buradkar  
-**Guide:** `<Guide Name>`  
+**Guide:** Dr. Saurabh Shukla, Assistant Professor, Department of Information Technology, IIIT Lucknow  
 **Institution:** Indian Institute of Information Technology, Lucknow (IIIT Lucknow)
 
 ---
@@ -24,7 +26,7 @@ ActionGuard consists of:
 - a **Python SDK** (`actionguard/sdk.py`) that wraps agent tools and enforces the verdict;
 - a **dashboard** (`actionguard/dashboard.html`) for reviewers.
 
-ActionGuard does not execute tools, sandbox processes, or inspect prompts. Those are outside its scope.
+ActionGuard does not sandbox processes or inspect prompts. Those are outside its scope. It executes a tool itself only for tools in its registry (FR-22); every other tool runs in the agent's process after the SDK check.
 
 ### 1.3 Definitions, acronyms and abbreviations
 
@@ -137,13 +139,17 @@ Priority uses MoSCoW: **M** = Must, **S** = Should, **C** = Could.
 | **FR-11** | **Admin authentication.** Approve, reject, lockdown and policy reload shall require header `Authorization: Bearer <ACTIONGUARD_ADMIN_TOKEN>`, compared in constant time. An empty configured token shall never authenticate. | M | No or wrong token → `401 {"error":"admin token required"}`. |
 | **FR-12** | **Lockdown control.** `POST /v1/lockdown {enabled, by}` shall set or clear lockdown, write an audit event (`lockdown_on`/`lockdown_off`) and broadcast a `lockdown` event. | M | Response `{"lockdown": true}`; the dashboard shows the banner. |
 | **FR-13** | **Policy validation and hot reload.** Policies with unknown effects, missing `id`/`tool`/`effect`, invalid regex, a non-integer `risk` or an invalid `default_decision` shall be rejected. `POST /v1/policy/reload` shall load the file again and, on any error, keep the old policy. | M | Bad file → `400 "policy rejected, old policy kept: ..."`; `GET /v1/policy` is unchanged. |
-| **FR-14** | **Audit ledger.** Every evaluation, approval, rejection, expiry, lockdown change and policy reload shall append one record to `audit` with `prev_hash` and `hash = SHA-256(JSON[prev, ts, action_id, event, data])`. The first `prev_hash` is 64 zeros. | M | Events `evaluated`, `approved`, `rejected`, `expired`, `lockdown_on`, `lockdown_off`, `policy_reloaded` appear. |
-| **FR-15** | **Chain verification.** `GET /v1/audit/verify` shall recompute the chain and return `{ok:true, checked, head}` or `{ok:false, broken_at, checked}`. | M | After `demo/tamper.py` edits one row, verification reports `ok:false` with that `seq`. |
-| **FR-16** | **Live events.** `GET /v1/events` shall stream `data: {"type": "action"\|"lockdown"\|"policy", "data": ...}` messages, with a `: keepalive` comment after 15 s of inactivity. | S | A submitted action appears on the stream as type `action`. |
+| **FR-14** | **Audit ledger.** Every evaluation, approval, rejection, expiry, lockdown change and policy reload shall append one record to `audit` with `prev_hash` and `hash = SHA-256(JSON[prev, ts, action_id, event, data])`. The first `prev_hash` is 64 zeros. With an audit key file (#11) every new record is version 2: `hash = HMAC-SHA256(key[key_id], same payload)`, with `v = 2` and `key_id` stored; execution events (FR-22) are recorded the same way. | M | Events `evaluated`, `approved`, `rejected`, `expired`, `lockdown_on`, `lockdown_off`, `policy_reloaded` appear. |
+| **FR-15** | **Chain verification.** `GET /v1/audit/verify` (or `POST` with a checkpoint) shall recompute the chain, check each version-2 MAC, compare a supplied checkpoint, and reconcile `actions.status` and `executions.state` with the ledger. It returns `ok, checked, head, head_seq, authenticated, legacy, checkpoint, reconciliation, guarantee`, plus `broken_at` and `reason` on failure ([API spec §0.8](03-api-and-policy-spec.md)). | M | After `demo/tamper.py` edits one row, verification reports `ok:false` with that `seq`. |
+| **FR-16** | **Live events.** `GET /v1/events` shall stream `id: <n>` + `data: {"type": "action"\|"lockdown"\|"policy"\|"resync", "data": ...}` messages, with a `: keepalive` comment after 15 s of inactivity, and replay missed events from `Last-Event-ID` or `?since=` (#12). | S | A submitted action appears on the stream as type `action`. |
 | **FR-17** | **Query endpoints.** The system shall provide `GET /v1/actions[?status=]` (newest first, max 200), `GET /v1/actions/{id}`, `GET /v1/stats`, `GET /v1/policy`, `GET /v1/health`. | M | Unknown id → `404`. |
 | **FR-18** | **SDK enforcement.** `Guard.protect()` shall wrap a function so that the gateway is consulted with all bound arguments (defaults included) before the body runs. `allowed`/`approved` → run. `pending` → call `on_pending` once, then poll every `poll_seconds`. Any other status → raise `Blocked` without running the body. | M | `rm -rf /` raises `Blocked`; the body never executes. |
 | **FR-19** | **SDK fail-closed.** If no decision can be obtained, the SDK shall raise `Blocked` and the tool shall not run. The status names the cause: `gateway-error` (the gateway returned an HTTP error, with code and body), `gateway-unreachable` (connection refused, timeout), `invalid-args` (arguments not JSON-serialisable). | M | `Guard(url="http://127.0.0.1:9").check(...)` raises `Blocked` with status `gateway-unreachable`. |
 | **FR-20** | **Dashboard.** A single page at `/` shall show statistics, a live action feed with expandable reasons, pending approvals with Approve/Reject, audit verification, the active policy and a kill-switch toggle. The admin token comes from the `?token=` query parameter. | S | Visual check (see [User manual](08-user-manual.md)). |
+| **FR-22** | **Gateway-owned execution (#9).** For a registered tool, `POST /v1/actions/{id}/execute` by the owning agent shall dispatch the stored argument snapshot with the gateway's own credential only if the action is `allowed`/`approved`, lockdown is off, the policy digest is unchanged, the authorization is under 300 s old and the argument digests match; dispatch happens at most once per action and is never retried. Outcomes are `succeeded`, `failed` or `uncertain`; uncertain ones are settled by lookup at start-up or `POST /v1/actions/{id}/reconcile`. | M | `tests/test_executor.py` (36 tests). |
+| **FR-23** | **Isolated reference deployment (#10).** `deployment/docker-compose.yml` shall run agent, gateway and payments service so that the agent has no route to the service and no access to the gateway's files, and `read_workspace` shall refuse absolute paths, `..`, symbolic links, hard links and directories replaced during the read. | M | `deployment/check_isolation.py` 15/15 inside the agent container; `tests/test_workspace.py` (17 tests). |
+| **FR-24** | **Authenticated audit (#11).** The gateway shall take an audit key file (`--audit-key-file`, `--gen-audit-key` to create or rotate), export MAC'd checkpoints (`GET /v1/audit/checkpoint`, admin) and refuse to open a keyed ledger without its matching key. | M | `tests/test_audit.py` (28 tests). |
+| **FR-25** | **Resumable events and bounded dashboard (#12).** Event ids shall strictly increase, `X-Event-Cursor` shall mark snapshots, at most 50 streams shall be open, a full subscriber queue shall never block a producer, and the dashboard shall keep at most 500 feed rows while still listing every pending action. | S | `tests/test_events.py` (11 tests); browser check. |
 | **FR-21** | **Configuration.** The gateway shall accept `--host`, `--port`, `--policy`, `--db`, read the token from `ACTIONGUARD_ADMIN_TOKEN` (default `demo-admin-token`, also used when the variable is empty), and print a warning when the default token is used. | S | Startup banner shows URL, policy name, rule count and DB path. |
 
 ---
@@ -152,8 +158,8 @@ Priority uses MoSCoW: **M** = Must, **S** = Should, **C** = Could.
 
 | ID | Category | Requirement | Measure / evidence |
 |---|---|---|---|
-| **NFR-1** | Performance | Engine evaluation shall take **< 10 ms** per action with the 20-rule default policy. | **Measured: median 0.133 ms, best 0.118 ms** per `Engine.evaluate` (mix of 6 representative actions, `timeit` 5 × 2000 rounds, rate limit disabled to avoid short-circuit; Apple M1, Python 3.14.6). Slowest single case 0.19 ms (unknown tool). |
-| **NFR-2** | Performance | End-to-end decision (SDK → HTTP → engine → SQLite + audit → response) should be < 50 ms on localhost. | Measured: `Gateway.submit` 2.42 ms; SDK `check()` round trip median 3.09 ms, p95 10.75 ms (300 calls). |
+| **NFR-1** | Performance | Engine evaluation shall take **< 10 ms** per action with the 20-rule default policy. | **Measured: median 0.133 ms, best 0.118 ms** per `Engine.evaluate` (mix of 6 representative actions, `timeit` 5 × 2000 rounds, rate limit disabled to avoid short-circuit; Apple M1, Python 3.14.6). Slowest single case 0.19 ms (unknown tool). Re-measured 2026-12-07 with `eval/benchmark.py` (19-rule default policy, 151 cases × 50): median 0.023 ms, p99 0.034 ms. |
+| **NFR-2** | Performance | End-to-end decision (SDK → HTTP → engine → SQLite + audit → response) should be < 50 ms on localhost. | Measured (v1.0): `Gateway.submit` 2.42 ms; SDK `check()` round trip median 3.09 ms, p95 10.75 ms (300 calls). Re-measured 2026-12-07 with `eval/benchmark.py`: `Gateway.submit` median 0.430 ms; SDK `check()` median 0.854 ms, p99 1.623 ms (2,000 calls). |
 | **NFR-3** | Security | An agent shall not be able to approve, reject, lock down or reload policy without the admin token. | FR-11; test `test_human_approval_flow` asserts `401`. |
 | **NFR-4** | Security | All input from agents is untrusted: names are allow-list validated, the body size is bounded, and regex patterns come only from the policy file, never from requests. | FR-2; `test_input_validation`. |
 | **NFR-5** | Reliability (fail-closed) | Every failure path shall result in non-execution: gateway unreachable, HTTP error, unanswered approval, invalid policy reload (old policy kept), unknown tool (default `review`). | FR-6, FR-10, FR-13, FR-19. |
@@ -295,6 +301,10 @@ Test-case IDs refer to [05-test-plan.md](05-test-plan.md). TC-01 to TC-15 and TC
 | FR-19 | `sdk.py` `Guard.check` | TC-13 |
 | FR-20 | `actionguard/dashboard.html` | TC-30 |
 | FR-21 | `server.py` `main` | TC-30 |
+| FR-22 | `executor.py`, `Store.claim_execution`, `Gateway.execute`, `sdk.py` `Guard.execute` | TC-34 |
+| FR-23 | `executor.read_workspace`, `deployment/` | TC-35 |
+| FR-24 | `store.py` `verify_chain`, `checkpoint`; `audit.py` | TC-22, TC-36 |
+| FR-25 | `server.py` `publish`, `_stream`; `dashboard.html` | TC-28, TC-37 |
 | NFR-1, NFR-2 | `engine.py`, whole stack | Benchmark in [05-test-plan.md §7](05-test-plan.md#7-performance-measurement) |
 | NFR-3 | `server.py` | TC-12, TC-24 |
 | NFR-5 | `sdk.py`, `store.py`, `engine.py` | TC-06, TC-13, TC-26, TC-27 |

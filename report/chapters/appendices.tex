@@ -3,7 +3,7 @@
 All commands run from the repository root with Python 3.10 or newer. The core needs no third-party packages; the figures need \code{matplotlib}.
 
 \begin{lstlisting}[language=bash]
-python3 -m unittest discover -s tests -v       # 69 tests (1 skipped without the optional demo SDK)
+python3 -m unittest discover -s tests -v       # 161 tests (1 skipped without the optional demo SDK)
 python3 eval/benchmark.py                      # eval/results/results.json and results.md
 pip install matplotlib && python3 eval/plots.py   # report/figures/*.pdf
 python3 -m actionguard --demo                  # terminal 1: gateway and dashboard on :8700
@@ -11,6 +11,16 @@ python3 demo/run_demo.py --auto                # terminal 2: the six scenarios
 python3 demo/tamper.py                         # then "Verify audit chain" in the dashboard
 pip install build && python3 -m build          # wheel and sdist
 cd report && tectonic main.tex                 # this report
+\end{lstlisting}
+
+The reference deployment and the offline audit tools need Docker Compose v2 on Linux (or a Linux virtual machine) and a gateway database respectively:
+
+\begin{lstlisting}[language=bash]
+docker compose -f deployment/docker-compose.yml up --build \
+    --abort-on-container-exit --exit-code-from agent   # 15 isolation checks; exit 0 if all pass
+docker compose -f deployment/docker-compose.yml down -v
+python3 -m actionguard.audit checkpoint --db DB --audit-key-file KEY > cp.json
+python3 -m actionguard.audit verify --db DB --audit-key-file KEY --checkpoint cp.json
 \end{lstlisting}
 
 Timings depend on the machine. \code{results.json} records the platform it was produced on.
@@ -53,7 +63,7 @@ Rule & Tool & Effect & Risk & Description\\
 \end{longtable}
 }
 
-\chapter{REST API Summary}\label{app:api}
+\chapter{REST API and Command-Line Summary}\label{app:api}
 
 \begin{table}[ht]
 \centering
@@ -66,15 +76,45 @@ Method and path & Role & Purpose\\
 \midrule
 \code{POST /v1/actions} & agent & Submit an action and receive the verdict\\
 \code{GET /v1/actions/\{id\}} & agent (own) & Poll an action while it waits for review\\
-\code{GET /v1/actions} & agent (own) & List actions; filters \code{status}, \code{limit}, \code{before}\\
+\code{GET /v1/actions} & agent (own) & List actions; filters \code{status}, \code{agent}, \code{limit}, \code{before}; \code{X-Event-Cursor} for reviewers\\
+\code{POST /v1/actions/\{id\}/execute} & agent (owner only) & Gateway executes an authorised action of a registered tool\\
+\code{GET /v1/actions/\{id\}/execution} & agent (own) & Execution record\\
+\code{POST /v1/actions/\{id\}/reconcile} & admin & Settle an uncertain execution\\
 \code{POST /v1/actions/\{id\}/approve}, \code{/reject} & reviewer & Human decision\\
-\code{GET /v1/stats}, \code{/v1/policy}, \code{/v1/audit/verify} & reviewer & Dashboard data\\
-\code{GET /v1/events} & reviewer & Server-sent event stream\\
+\code{GET /v1/stats}, \code{/v1/policy} & reviewer & Dashboard data\\
+\code{GET}, \code{POST /v1/audit/verify} & reviewer & Verify the ledger, optionally against a checkpoint\\
+\code{GET /v1/audit/checkpoint} & admin & MAC'd checkpoint of the chain head\\
+\code{GET /v1/events} & reviewer & Server-sent event stream; resumes from \code{Last-Event-ID} or \code{since}\\
 \code{POST /v1/lockdown} & admin & Kill switch (JSON boolean \code{enabled})\\
 \code{POST /v1/policy/reload} & admin & Validate, audit, then activate the policy file\\
 \code{POST /v1/principals/reload} & admin & Reload credentials (revocation)\\
 \code{POST /v1/session}, \code{/v1/session/logout} & none & Dashboard sign-in and sign-out\\
 \code{GET /v1/me}, \code{/v1/health} & any / none & Current identity; liveness\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Table~\ref{tab:cli} lists the gateway's command-line options. The offline audit tools are \code{python -m actionguard.audit checkpoint} and \code{verify}, shown in Appendix~\ref{app:repro}.
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Options of \texttt{python -m actionguard}.}
+\label{tab:cli}
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+Option & Effect\\
+\midrule
+\code{-{}-host}, \code{-{}-port} & Listening address; default \code{127.0.0.1:8700}\\
+\code{-{}-policy FILE} & Policy file; default the built-in conservative policy, or the demo policy with \code{-{}-demo}\\
+\code{-{}-principals FILE} & Credentials file of agents, reviewers and admins (token hashes); required unless \code{-{}-demo}\\
+\code{-{}-demo} & Demo policy and public demonstration tokens\\
+\code{-{}-db FILE} & SQLite database; default \code{actionguard.db}; the payload store is \code{FILE.payloads}\\
+\code{-{}-audit-key-file PATH} & HMAC key file for the audit ledger; with \code{-{}-demo} the default is \code{<db>.auditkey}, created if missing\\
+\code{-{}-gen-audit-key PATH} & Create or rotate a key file, print the new key identifier, and exit\\
+\code{-{}-hash-token TOKEN} & Print the SHA-256 hash to put in a principals file, and exit\\
+\code{-{}-payment-service URL} & Register \code{transfer\_funds} for gateway execution; the token comes from \code{ACTIONGUARD\_PAYMENT\_TOKEN}\\
+\code{-{}-workspace DIR} & Register \code{read\_workspace} for reads of files under \code{DIR} only\\
 \bottomrule
 \end{tabularx}
 \end{table}

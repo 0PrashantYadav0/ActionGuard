@@ -103,10 +103,11 @@ The project had the following objectives. Each is stated so that it can be check
   \item \textbf{Risk scoring.} Compute an additive risk score from 0 to 100 for each action. A score of 50 or more escalates an allowed action to review, and a score of 90 or more forces a denial.
   \item \textbf{Human review.} Hold \code{review} actions for a human reviewer, deny them automatically when the approval timeout expires, and make sure that an agent credential can never approve or reject an action.
   \item \textbf{Global controls.} Provide a persistent kill switch that takes effect on the next evaluation, and a per-principal rate limit (by default 20 actions in 10 seconds) against runaway loops.
-  \item \textbf{Tamper-evident audit.} Record every decision and administrative change in an append-only ledger linked by a SHA-256 hash chain, provide an endpoint that verifies the chain, and redact secrets from arguments before they are stored or displayed.
+  \item \textbf{Tamper-evident audit.} Record every decision and administrative change in an append-only ledger linked by a hash chain and authenticated with a key held outside the database, provide signed checkpoints and an endpoint that verifies the chain against them, and redact secrets from arguments before they are stored or displayed.
   \item \textbf{Labelled evaluation.} Build a corpus of agent tool calls whose attack classes trace back to InjecAgent, AgentDojo, OWASP and MITRE ATLAS, together with benign controls. Report the interception rate, the outright denial rate, the false-denial rate and the human-review load, and compare the default policy with ablated variants.
   \item \textbf{Performance.} Keep engine evaluation under 10~ms per action and the end-to-end decision over HTTP on localhost under 50~ms. These are the targets in the project's software requirements specification.
   \item \textbf{Engineering quality.} Use only the Python 3.10+ standard library for the core, and run unit, integration and regression tests in continuous integration on every supported Python version.
+  \item \textbf{Gateway-owned execution and isolation.} For registered tools, let the gateway hold the downstream credential and run the approved call itself, and show in an isolated reference deployment that the agent can reach neither the protected service nor the gateway's files except through the gateway.
 \end{enumerate}
 
 % ------------------------------------------------------------------------
@@ -114,18 +115,17 @@ The project had the following objectives. Each is stated so that it can be check
 
 \subsection{In scope}
 
-The project covers a single-host gateway with an HTTP API, bound to the loopback interface by default, that authenticates agents, reviewers and administrators with separate credentials; the policy engine with a conservative default policy and a separate demonstration policy; a Python SDK that protects a function with one decorator and fails closed; a SQLite store with a hash-chained audit ledger and secret redaction; a single-page reviewer dashboard; and scripted attack demonstrations, the labelled benchmark and the automated test suite.
+The project covers a single-host gateway with an HTTP API, bound to the loopback interface by default, that authenticates agents, reviewers and administrators with separate credentials; the policy engine with a conservative default policy and a separate demonstration policy; a Python SDK that protects a function with one decorator and fails closed; a SQLite store with an HMAC-authenticated, hash-chained audit ledger, external checkpoints and secret redaction; gateway-owned execution for two registered tools, a payment adapter and a workspace-read adapter; a single-page reviewer dashboard with resumable live updates; a Docker Compose reference deployment that isolates the agent; and scripted attack demonstrations, the labelled benchmark and the automated test suite.
 
 \subsection{Out of scope}
 
-The following items were left out on purpose. Several are natural next steps and are discussed as future work in Chapter~\ref{ch:conclusion}.
+The following items were left out on purpose. The first two are open issues in the project repository, and all are discussed as future work in Chapter~\ref{ch:conclusion}.
 
 \begin{itemize}
-  \item \textbf{Gateway-owned execution.} The SDK is cooperative: the agent's process asks for a decision and then runs the tool itself, so code that calls a tool directly bypasses the check. Letting the gateway hold tool credentials and execute approved calls would remove the bypass.
-  \item \textbf{Isolated deployment.} The gateway, its database and its policy file run on the agent's host, where an agent with shell access could edit them. A separate host or container is future work.
-  \item \textbf{HMAC audit checkpoints.} The ledger uses an unkeyed SHA-256 chain, so anyone who can write to the database file can rewrite a record and recompute every later hash. Keyed checkpoints or an external anchor for the chain head would close this gap (Section~\ref{sec:lit-logging}).
-  \item \textbf{Server-Sent Events replay.} The dashboard receives updates as Server-Sent Events \cite{whatwgsse}. Missed events are not replayed on reconnect; the dashboard reloads current state instead.
-  \item \textbf{Other exclusions.} Prompt-injection detection, operating-system sandboxing of the tools, multi-node deployment with shared rate-limit state, single sign-on with per-user reviewer roles, semantic analysis of arguments, and SDKs for languages other than Python. The HTTP API itself is language-neutral.
+  \item \textbf{Semantic analysis of arguments (issue \#22).} Rules match text with regular expressions. Shell commands and SQL are not parsed before matching, so an obfuscated command can avoid a deny rule and is caught only by the review default.
+  \item \textbf{Live-model evaluation (issue \#23).} The benchmark evaluates decisions on fixed tool calls. Running ActionGuard under AgentDojo or InjecAgent with real models is not part of this project.
+  \item \textbf{Mediation of every capability.} The gateway executes two tools. Tools that are not registered with it are still checked by the cooperative SDK and run in the agent's process, and only the reference deployment removes the agent's direct route to the two protected capabilities.
+  \item \textbf{Other exclusions.} Prompt-injection detection, operating-system sandboxing of tools, multi-node deployment with shared rate-limit state, single sign-on with per-user reviewer roles, TLS between agent and gateway, and SDKs for languages other than Python. The HTTP API itself is language-neutral.
 \end{itemize}
 
 % ------------------------------------------------------------------------
@@ -135,10 +135,11 @@ The project makes the following contributions.
 
 \begin{enumerate}
   \item \textbf{A decision procedure for agent tool calls} that combines four rule effects, an additive risk score, a human \textsf{review} outcome with fail-closed expiry, a kill switch and a per-principal rate limit in one deterministic function. The procedure and its threat model are given in Chapter~\ref{ch:method}.
-  \item \textbf{A working implementation} in the Python standard library: gateway, policy engine, client SDK, redaction, hash-chained audit ledger and live dashboard, with 58 automated tests that run in continuous integration. Chapter~\ref{ch:design} describes the design.
+  \item \textbf{A working implementation} in the Python standard library: gateway, policy engine, client SDK, redaction, an HMAC-authenticated audit ledger with external checkpoints, gateway-owned execution with crash reconciliation, and a live dashboard with resumable events, with 161 automated tests that run in continuous integration. Chapter~\ref{ch:design} describes the design.
   \item \textbf{A labelled benchmark} of 151 agent tool calls. It contains 108 attacks in ten classes traced to InjecAgent, AgentDojo, the OWASP Top~10 for LLM Applications and MITRE ATLAS, and 43 benign controls split into routine calls, which should pass, and sensitive calls, which should reach a human.
   \item \textbf{An evaluation} of decision quality, ablations of the policy design, latency, throughput and audit verification cost, reported in Chapter~\ref{ch:results}. Under the default policy, every attack in the corpus was intercepted, no benign call was denied, and 46.4\% of calls went to a human.
-  \item \textbf{A statement of limits.} The report states where the guarantees end: the cooperative SDK, the unkeyed audit chain, and the fact that the same team wrote both the policy and the corpus.
+  \item \textbf{An isolated reference deployment} in Docker Compose, in which the agent holds only its own gateway token and an automated check confirms, from inside the agent container, that the payments service cannot be reached by name, that the gateway's files cannot be read, and that the mediated calls succeed.
+  \item \textbf{A statement of limits.} The report states where the guarantees end: tools outside the executor are still checked cooperatively, the isolation is tested on one platform, regular expressions miss obfuscated commands, and the same team wrote both the policy and the corpus.
 \end{enumerate}
 
 % ------------------------------------------------------------------------

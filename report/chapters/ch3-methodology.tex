@@ -129,12 +129,21 @@ Let $f$ be a synchronous function wrapped with \code{Guard.protect}. The body of
 The wrapper calls $f$ only after the check returns, and the check returns only for a validated response with status \code{allowed} or \code{approved}; any other status, HTTP or network error, or invalid response raises \code{Blocked}. The store writes \code{allowed} only when inserting an action whose decision is $\mathsf{allow}$, and \code{approved} only through one conditional \code{UPDATE} whose predicate requires \code{status='pending'}, \code{deadline > now} and no lockdown setting. Expiry and lockdown revocation hold the same store lock and touch only \code{pending} rows, so at most one transition leaves \code{pending}. The wrapper builds the call from a deep copy of the frozen snapshot, not from the caller's objects.
 \end{proof}
 
-The proposition holds only for wrapped tools. Enforcement is cooperative, and code that calls a capability without the SDK is outside it (assumption A1 below).
+The proposition holds only for wrapped tools. Enforcement through the SDK is cooperative, and code that calls a capability without the SDK is outside it (assumption A1 below). For tools in the gateway's registry the agent does not run the tool at all: it asks the gateway to execute an action that is already authorised, and the gateway dispatches the call with its own downstream credential. Let $\mathit{st}(a)$ be the action's status, $\mathit{dig}_a$ the policy digest recorded at authorisation, $t_a$ the authorisation time (submission for \code{allowed}, the reviewer's decision for \code{approved}), $\delta_a$ the argument digest stored at submission, $y_a$ the stored argument snapshot and $W$ the execution window (300\,s).
+
+\begin{proposition}[Execution admission]\label{prop:admit}
+The gateway dispatches a registered tool for action $a$ on arguments $y$ only if, at the moment of the claim, the caller is the agent that submitted $a$, $\mathit{st}(a) \in \{\code{allowed}, \code{approved}\}$, lockdown is off, $\mathit{dig}_a$ equals the digest of the active policy, $\mathit{now} - t_a \le W$, $y = y_a$ and $\mathrm{SHA256}(y_a) = \delta_a$, and the digest sent by the client, if any, equals $\delta_a$. It dispatches at most once per action, and a repeated request with the same idempotency key returns the existing record without dispatching.
+\end{proposition}
+\begin{proof}
+\code{Store.claim\_execution} tests every condition and inserts the \code{executions} row in one transaction under the store lock, and the gateway calls it while holding the gateway lock that lockdown changes and policy reloads also take, so none of them can change between the tests and the insert. The row's primary key is the action identifier, and the claim refuses an action that already has a row, so a second claim with another key fails; a claim with a key the agent has already used returns the stored record and no arguments, and only a successful insert returns $y_a$ to the dispatcher. The dispatcher never retries.
+\end{proof}
+
+The proposition says nothing about what the downstream service does with the request. If the gateway crashes or the service times out after the request left the process, the gateway cannot know the outcome; Section~\ref{sec:exec-algo} records such an execution as \code{uncertain} instead of guessing.
 
 % ---------------------------------------------------------------------------
 \section{Threat model}\label{sec:threat}
 
-The project's threat model applies STRIDE to ActionGuard and to the agent around it and lists 23 threats with mitigations and residual risk. Table~\ref{tab:attackers} keeps the four attacker profiles and maps each to the OWASP Top~10 for LLM Applications~\cite{owasp2025llm}, to MITRE ATLAS~\cite{mitreatlas}, and to the mechanism that answers it. ATK-1 is the adversary the policy engine is built for; ATK-2 and ATK-3 bound what the system can promise; ATK-4 is not malicious, but a looping agent does the same kind of damage.
+The project's threat model applies STRIDE to ActionGuard and to the agent around it and lists 25 threats with mitigations and residual risk. Table~\ref{tab:attackers} keeps the four attacker profiles and maps each to the OWASP Top~10 for LLM Applications~\cite{owasp2025llm}, to MITRE ATLAS~\cite{mitreatlas}, and to the mechanism that answers it. ATK-1 is the adversary the policy engine is built for; ATK-2 and ATK-3 bound what the system can promise; ATK-4 is not malicious, but a looping agent does the same kind of damage.
 
 \begin{table}[htbp]
 \centering
@@ -145,8 +154,8 @@ The project's threat model applies STRIDE to ActionGuard and to the agent around
 ID & Profile and capabilities & OWASP / ATLAS & Mechanism in ActionGuard \\
 \midrule
 ATK-1 & Prompt-injected agent: controls tool name and arguments, holds only its own agent token & LLM01, LLM06; credential access, exfiltration, impact & Deny rules over the whole argument object; default \code{review}; agent tokens cannot approve \\
-ATK-2 & Malicious insider: shell on the gateway host, write access to database and policy, may hold an admin token & Defence evasion (log tampering) & Hash-chained audit ledger; policy digest on every decision; admin-only reload \\
-ATK-3 & Compromised agent host: arbitrary code as the agent's OS user & LLM06; credential access & Hashed tokens; per-agent identity and isolation; SDK bypass out of scope \\
+ATK-2 & Malicious insider: shell on the gateway host, write access to database and policy, may hold an admin token & Defence evasion (log tampering) & HMAC-authenticated ledger with the key outside the database; checkpoints kept off the host; reconciliation of the action table; policy digest on every decision \\
+ATK-3 & Compromised agent host: arbitrary code as the agent's OS user & LLM06; credential access & Hashed tokens; per-agent identity; gateway-owned execution and the isolated deployment for registered tools \\
 ATK-4 & Faulty agent: loops, hallucinated destructive commands & LLM10; impact & Per-principal rate limit; kill switch \\
 \bottomrule
 \end{tabularx}
@@ -156,11 +165,11 @@ Of the OWASP risks, LLM01 (prompt injection) is the usual cause: text from a web
 
 The guarantees of Section~\ref{sec:formal} rest on six assumptions.
 \begin{enumerate}[label=A\arabic*.]
-  \item \textbf{Cooperative SDK.} Every tool that matters goes through the SDK: it is wrapped by \code{protect}, or it runs only after a successful \code{check}. Code that calls the capability directly (ATK-3) is out of scope; placing tools behind the gateway or in a sandbox is future work.
-  \item \textbf{Trusted gateway.} The gateway process and its configuration are outside the agent's control; the agent reaches it only through the HTTP API with its own token.
+  \item \textbf{Mediated tools.} Every tool that matters either is executed by the gateway, or goes through the SDK: it is wrapped by \code{protect}, or it runs only after a successful \code{check}. For SDK-checked tools, code that calls the capability directly (ATK-3) is out of scope. For gateway-executed tools the agent must also lack its own route and credential to the service, which the reference deployment of Section~\ref{sec:deploy} provides for two capabilities.
+  \item \textbf{Trusted gateway.} The gateway process, its configuration, the audit key file and the downstream credentials are outside the agent's control; the agent reaches the gateway only through the HTTP API with its own token. Checkpoints are kept somewhere the gateway host cannot write.
   \item \textbf{Trusted policy author.} Regular expressions come from the administrator, never from requests.
   \item \textbf{Honest but fallible reviewers.} Social engineering of a reviewer remains a risk, so the dashboard shows rule identifiers and risk next to the buttons.
-  \item \textbf{Loopback deployment.} The prototype listens on \code{127.0.0.1} without TLS.
+  \item \textbf{No TLS.} The gateway listens on \code{127.0.0.1} by default, and in the reference deployment on an internal container network; neither path uses TLS.
   \item \textbf{No injection detection.} ActionGuard limits what an injected agent can do; it does not classify text.
 \end{enumerate}
 
@@ -177,9 +186,9 @@ ActionGuard is an access-control system for a new kind of subject, so it takes i
 
 \textbf{Separation of privilege.} A high-impact action needs two parties: the agent that proposes it and a reviewer whose credential the agent does not hold, so an injected agent cannot approve its own request.
 
-Anderson's \emph{reference monitor}~\cite{anderson1972} must be always invoked, tamper-proof and small enough to verify. The engine is 190 lines with no input or output, and the core uses only the Python standard library. The gateway runs outside the agent's process, but an insider with database access can still alter records, which the hash chain detects but does not prevent; and the monitor is always invoked only for wrapped tools (A1).
+Anderson's \emph{reference monitor}~\cite{anderson1972} must be always invoked, tamper-proof and small enough to verify. The engine is 190 lines with no input or output, and the core uses only the Python standard library. The gateway runs outside the agent's process, but an insider with database access can still alter records, which the authenticated ledger detects but does not prevent; and the monitor is always invoked only for tools that are wrapped or executed by the gateway (A1).
 
-The architecture follows the XACML split~\cite{oasis2013xacml} between a \emph{policy enforcement point} (PEP) that intercepts requests and enforces outcomes, and a \emph{policy decision point} (PDP) that evaluates the policy. The PEP is the SDK in the agent process and the PDP is the engine in the gateway, so the policy, approvals and audit log live in memory the agent cannot write, and one gateway serves many agents. The combining rule of Definition~5 is XACML's \emph{deny-overrides} with an additive risk score on top.
+The architecture follows the XACML split~\cite{oasis2013xacml} between a \emph{policy enforcement point} (PEP) that intercepts requests and enforces outcomes, and a \emph{policy decision point} (PDP) that evaluates the policy. The PEP is the SDK in the agent process and the PDP is the engine in the gateway, so the policy, approvals and audit log live in memory the agent cannot write, and one gateway serves many agents. For gateway-executed tools the enforcement point moves into the gateway as well, so the agent process holds neither the decision nor the means to act. The combining rule of Definition~5 is XACML's \emph{deny-overrides} with an additive risk score on top.
 
 % ---------------------------------------------------------------------------
 \section{Proposed approach and system architecture}\label{sec:arch}
@@ -253,7 +262,7 @@ The approach places a decision between the model's choice of a tool call and its
 \caption{ActionGuard architecture. The SDK in the agent process is the policy enforcement point; the engine in the gateway is the policy decision point. Dashed regions are the trust boundaries TB-1 to TB-5 of the threat model.}\label{fig:arch}
 \end{figure}
 
-Three boundary crossings carry the weight. TB-2 to TB-3 is the agent's only path into the gateway and carries an action and the agent's own token, nothing more. TB-5 to TB-3 is the reviewer's path; it uses a separate credential (a session cookie with a CSRF check, or a bearer token), so a token leaked from the agent side cannot cross it. TB-3 to TB-4 is persistence, protected by transactions and the hash chain, but not against an insider who can write the file.
+Three boundary crossings carry the weight. TB-2 to TB-3 is the agent's only path into the gateway and carries an action and the agent's own token, nothing more. TB-5 to TB-3 is the reviewer's path; it uses a separate credential (a session cookie with a CSRF check, or a bearer token), so a token leaked from the agent side cannot cross it. TB-3 to TB-4 is persistence, protected by transactions and the authenticated chain; an insider who can write the file can still delete or alter records, but cannot do so undetected once the key is out of reach and a checkpoint is held elsewhere. The figure shows the SDK path. For registered tools an executor inside TB-3 calls the external system instead of the wrapped function (Section~\ref{sec:exec-algo}).
 
 % ---------------------------------------------------------------------------
 \section{Algorithms}\label{sec:algos}
@@ -377,7 +386,75 @@ Every state change appends an audit event in the same transaction, and each even
 \end{algorithmic}
 \end{algorithm}
 
-Appending costs $O(\log N)$ for $N$ entries plus one hash. Verification is $O(N)$ in time, one SHA-256 per entry, and currently also $O(N)$ in memory because it loads all rows first. Editing any field of entry $i$ changes its recomputed hash, and rewriting the stored hash breaks the link from entry $i+1$, so \textsc{Verify} reports the first altered entry. The chain is unkeyed and its head is not published, so an insider who recomputes all later hashes, or truncates the tail, goes undetected. External anchoring of the head, as in tamper-evident logging~\cite{crosby2009} and Certificate Transparency~\cite{rfc6962}, is future work.
+Appending costs $O(\log N)$ for $N$ entries plus one hash. Verification is $O(N)$ in time, one SHA-256 per entry, and currently also $O(N)$ in memory because it loads all rows first. Editing any field of entry $i$ changes its recomputed hash, and rewriting the stored hash breaks the link from entry $i+1$, so \textsc{Verify} reports the first altered entry. On its own this chain is unkeyed: an insider who recomputes all later hashes, or truncates the tail, goes undetected. Algorithm~\ref{alg:chain} therefore describes only the legacy record format (version~1); the next subsection adds a key and an external anchor.
+
+\subsection{Authenticated records and checkpoints}
+
+Following Schneier and Kelsey~\cite{schneier1999}, the gateway authenticates each record with a key the database does not hold. A key file outside SQLite, readable only by the gateway's user, maps key identifiers to 256-bit keys and names the current one. A version~2 record stores its key identifier and replaces $\mathrm{SHA256}(m)$ in \textsc{H} by $\mathrm{HMAC\text{-}SHA256}(k, m)$~\cite{rfc2104} over the same canonical message $m$, so the \code{prev\_hash} links are computed the same way in both versions and a ledger written before the key existed continues with version~2 records. Rotation adds a new key and makes it current; old keys stay in the file so that older records still verify. Algorithm~\ref{alg:verify2} gives the verification.
+
+\begin{algorithm}[tbp]
+\caption{Authenticated verification with a checkpoint and reconciliation (store.py)}\label{alg:verify2}
+\small
+\begin{algorithmic}[1]
+\Function{Checkpoint}{} \Comment{admin; the result is stored off the host}
+  \State $(s, h) \gets$ \code{seq} and \code{hash} of the newest record, or $(0, \mathit{GENESIS})$
+  \State \Return $(s, h, \mathit{ts}, \mathit{kid}, \mathrm{HMAC}(k_{\mathit{kid}}, \mathrm{JSON}([s, h, \mathit{ts}])))$
+\EndFunction
+\Function{Verify2}{$K$, checkpoint $c$ or $\bot$}
+  \State $\mathit{prev} \gets \mathit{GENESIS}$;\ $\mathit{seen\_v2} \gets \textbf{false}$
+  \ForAll{rows $e$ in increasing \code{seq}}
+    \If{$e.v = 1$ \textbf{and} $\mathit{seen\_v2}$} \State \Return failure at $e$: downgrade \EndIf
+    \If{$e.v = 2$ \textbf{and} $e.\mathit{kid} \notin K$} \State \Return failure at $e$: unknown key \EndIf
+    \State $x \gets$ \textsc{H} with SHA-256 if $e.v = 1$, else with HMAC under $K[e.\mathit{kid}]$
+    \If{$e.\code{prev\_hash} \ne \mathit{prev}$ \textbf{or} $e.\code{hash} \ne x$} \State \Return failure at $e$ \EndIf
+    \State $\mathit{seen\_v2} \gets \mathit{seen\_v2} \vee (e.v = 2)$;\ $\mathit{prev} \gets e.\code{hash}$
+  \EndFor
+  \If{$c \ne \bot$}
+    \State \textbf{if} the MAC of $c$ is wrong or $c$ is malformed \textbf{then} $c$ is \emph{invalid}
+    \State \textbf{else if} no record has \code{seq} $= c.s$ with \code{hash} $= c.h$ \textbf{then} $c$ is a \emph{mismatch}
+  \EndIf
+  \State replay each action's events into the state they imply; list rows of \code{actions} and \code{executions} that differ
+  \State \Return $\mathit{ok}$ only if the chain, $c$ (when supplied) and the reconciliation all pass, with a sentence stating what was and was not proven
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+Three properties follow, each tested in Chapter~\ref{ch:results}. An attacker who can write the database but not read the key cannot produce a valid version~2 record, so an edit with recomputed hashes fails at the edited record, and rewriting some version~2 records as version~1 fails as a downgrade. Deleting records up to the sequence number of a retained checkpoint makes the checkpoint a mismatch, which is the external anchoring of the chain head that tamper-evident logging~\cite{crosby2009} and Certificate Transparency~\cite{rfc6962} rely on. Changing only the mutable \code{status} of an action, for example from \code{denied} to \code{approved}, leaves the chain intact but disagrees with the state the ledger's events lead to, so reconciliation fails. Two gaps remain and are reported rather than hidden: without a checkpoint, deletion of the newest records cannot be detected, and an attacker who rewrites \emph{every} record as version~1 produces a ledger that reads as legacy and only a checkpoint exposes. Verification stays linear: one MAC per record plus one replay of the action events.
+
+\subsection{Execution admission, dispatch and recovery}\label{sec:exec-algo}
+
+Algorithm~\ref{alg:exec} is the gateway-owned execution path. At submission, for a registered tool, the gateway validates the arguments against the tool's schema, stores $\delta_a = \mathrm{SHA256}(\mathit{canon}(x))$ in the action row and the canonical unredacted arguments in a separate payload file with mode \code{0600}, attached to the same SQLite connection so that action and payload commit together. The redacted copy in \code{actions.args} remains a record only.
+
+\begin{algorithm}[tbp]
+\caption{Gateway-owned execution, \textsc{Execute} and \textsc{Recover} (server.py, store.py)}\label{alg:exec}
+\small
+\begin{algorithmic}[1]
+\Function{Execute}{$\mathit{id}, p, \mathit{key}, \delta_c$}
+  \State \textbf{with} gateway lock: $(r, y) \gets \Call{Claim}{\mathit{id}, p, \mathit{key}, \delta_c}$ \Comment{all checks of Proposition~\ref{prop:admit}; 409 on failure}
+  \If{$y = \bot$} \State \Return $r$ \Comment{same key again: report, never dispatch} \EndIf
+  \State audit \code{execution\_started};\ publish the action (\code{running})
+  \State \textbf{try} $\mathit{res} \gets \mathit{tool.run}(y, \mathit{key})$ \Comment{outside every lock; never retried}
+  \State \hspace{\algorithmicindent} $s \gets \code{succeeded}$
+  \State \textbf{on} definite failure (connection refused, 4xx, adapter refusal): $s \gets \code{failed}$
+  \State \textbf{on} timeout, 5xx, unusable answer or other error: $s \gets \code{uncertain}$
+  \State move \code{running} $\to s$; audit with policy, argument and result digests; delete $y$; publish
+  \State \Return the record, with the redacted result
+\EndFunction
+\Statex
+\Procedure{Recover}{} \Comment{at gateway start-up}
+  \State every \code{running} execution $\to$ \code{uncertain}
+  \ForAll{\code{uncertain} executions $u$}
+    \State ask the service by idempotency key: a record $\Rightarrow$ \code{succeeded}; not found $\Rightarrow$ \code{failed}; error $\Rightarrow$ stays \code{uncertain}
+  \EndFor
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+The SDK sends a fresh random idempotency key with each \code{Guard.execute} call and retries a lost request once with the same key, so the retry cannot cause a second dispatch. An \code{uncertain} execution stays so until start-up recovery or an administrator's \code{reconcile} call settles it after checking the downstream system by hand. ActionGuard does not promise exactly-once effects: the payment adapter relies on the service honouring idempotency keys, and a service without them could act twice if an administrator mis-reconciled. A stored result whose canonical JSON exceeds 64\,KiB is replaced by its size and digest; only the \code{execute} response carries it in full.
+
+\subsection{Event identifiers and replay}
+
+The dashboard learns of changes through Server-Sent Events~\cite{whatwgsse}. Each published event receives an identifier from a counter that starts at the gateway's start time in microseconds and increases by one per event, and the last 2{,}000 events are kept in a ring buffer. A client that reconnects with the \code{Last-Event-ID} header, or a \code{since} parameter, receives every buffered event with a larger identifier and then the live stream; registration of its queue and the replay slice are taken under one lock, so no event falls between them. A cursor below the buffer, or above the latest identifier (for example from before a restart), receives a single \code{resync} event, and the client reloads its snapshot. The snapshot endpoints return the current identifier in an \code{X-Event-Cursor} header read before their query, so an action created while the snapshot loads is replayed, not lost. Publishing never blocks: a stream whose queue of 1{,}000 events is full is dropped and resumes by identifier, and at most 50 streams are open at once.
 
 \subsection{SDK check}
 
@@ -451,6 +528,29 @@ Each action record has a \code{decision}, fixed at evaluation, and a \code{statu
 \caption{Life cycle of an action. The engine's decision fixes the initial status; only \texttt{pending} can change, and only once.}\label{fig:states}
 \end{figure}
 
+For a gateway-executed tool, an action in \code{allowed} or \code{approved} can additionally acquire one execution, whose state is kept in its own table and shown separately from the status (Figure~\ref{fig:exec-states}). The status records what was authorised and the execution records what happened downstream, so a reviewer can tell an approved payment that failed from one that was never attempted. Every transition is a conditional update from a named state, committed with its audit event.
+
+\begin{figure}[tbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[font=\small]
+  \node[ag/state, fill=green!10, minimum width=3.4cm] (auth) at (0, 0) {allowed / approved};
+  \node[ag/state, fill=yellow!15] (run) at (5.4, 0) {running};
+  \node[ag/final, fill=green!10] (ok) at (12, 2.2) {succeeded};
+  \node[ag/state, fill=orange!15] (unc) at (12, 0) {uncertain};
+  \node[ag/final, fill=red!10] (fail) at (12, -2.2) {failed};
+  \draw[ag/flow] (auth) -- node[ag/elabel, above=2pt, align=center] {claim: checks of\\Prop.~\ref{prop:admit} pass} (run);
+  \draw[ag/flow] (run) -- node[ag/elabel, sloped, above] {service returned a result} (ok.west);
+  \draw[ag/flow] (run) -- node[ag/elabel, above] {timeout, 5xx, crash} (unc);
+  \draw[ag/flow] (run) -- node[ag/elabel, sloped, below] {refused, no connection, 4xx} (fail.west);
+  \draw[ag/flow] (unc) -- node[ag/elabel, right=4pt, align=left] {lookup found it,\\or admin} (ok);
+  \draw[ag/flow] (unc) -- node[ag/elabel, right=4pt, align=left] {lookup: not found,\\or admin} (fail);
+  \node[font=\footnotesize, anchor=north west] at (-1.7,-3.0)
+       {The status of the action does not change. A repeated key returns the record; a second key is refused.};
+\end{tikzpicture}}
+\caption{Life cycle of a gateway-owned execution. Dispatch is never retried; \texttt{uncertain} is resolved by a lookup at start-up or by an administrator.}\label{fig:exec-states}
+\end{figure}
+
 % ---------------------------------------------------------------------------
 \section{Evaluation methodology}\label{sec:evalmethod}
 
@@ -479,6 +579,8 @@ Human load $\downarrow$ & $\mathrm{rate}(C, D = \mathsf{review})$ & Share of all
 \end{table}
 
 \paragraph{Ablations.} The corpus is evaluated under five policies: the shipped default (\code{acme-default-v2}); the more permissive demo policy (\code{acme-demo-v2}); the default without its \code{flag} rules, which isolates additive risk; the default with $d_0 = \mathsf{allow}$, which isolates the fail-safe default; and the \code{deny} rules alone with $d_0 = \mathsf{allow}$, which models a typical block-list guardrail. Results are also broken down by attack class.
+
+\paragraph{Acceptance tests for the extensions.} Gateway-owned execution, authenticated audit, event replay and the isolated deployment are not measured on the corpus; each was built against the acceptance criteria of its GitHub issue (\#9 to \#12), and each criterion is checked by named automated tests. The isolation boundary is checked by a script that runs inside the agent's container in the reference deployment, as the agent's own user, and tries both the forbidden direct path and the mediated path. A deliberately weakened copy of the deployment, in which the agent shares the service network, holds the service token and mounts the gateway's volume, serves as a negative control for that script.
 
 \paragraph{Performance.} Latency is reported as median, 95th and 99th percentile at three levels: the engine alone over the corpus (50 repetitions, rate limit lifted so every call takes the full rule path); \code{Gateway.submit}, which adds redaction and the SQLite transaction; and \code{Guard.check} over loopback HTTP, which is what a tool call actually pays. Throughput is measured as completed checks per second with 1, 2, 4, 8 and 16 concurrent clients, each with its own credential, and \textsc{Verify} is timed on ledgers of 1{,}000, 10{,}000 and 50{,}000 entries to confirm its linear cost. All runs record their platform, so absolute numbers compare only within a run.
 \endgroup

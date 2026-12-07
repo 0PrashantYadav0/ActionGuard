@@ -51,3 +51,14 @@ jobs:
           python-version: "3.12"
       - name: Optional Claude demo constructs its tools (no API key, no calls)
         run: pip install ".[demo]" && python -m unittest tests.test_demo_smoke -v
+
+  deployment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Isolated reference deployment (checks run inside the agent container)
+        run: docker compose -f deployment/docker-compose.yml up --build --abort-on-container-exit --exit-code-from agent
+      - name: Tear down
+        if: always()
+        run: docker compose -f deployment/docker-compose.yml down -v

@@ -1,0 +1,69 @@
+# Reference deployment (#10): the agent reaches the payments service and the workspace only through the
+# gateway. Supported platform: Docker Compose v2 on Linux. See deployment/README.md.
+# Run: docker compose -f deployment/docker-compose.yml up --build --abort-on-container-exit --exit-code-from agent
+name: actionguard-reference
+
+x-image: &image
+  image: actionguard-reference:local
+  init: true  # PID 1 forwards SIGTERM, so `down` stops the servers at once
+  build:
+    context: ..
+    dockerfile: deployment/Dockerfile
+
+services:
+  payments:
+    <<: *image
+    command: ["python", "-m", "actionguard.testservice", "--host", "0.0.0.0", "--port", "8710"]
+    environment:
+      PAYMENT_SERVICE_TOKEN: test-only-payment-token-replace-me  # TEST FIXTURE: replace for any real use
+    networks: [service_net]
+
+  gateway:
+    <<: *image
+    command:
+      - sh
+      - -c
+      - >-
+        test -f /var/lib/actionguard/audit.key
+        || python -m actionguard --gen-audit-key /var/lib/actionguard/audit.key;
+        exec python -m actionguard --host 0.0.0.0 --port 8700
+        --policy /etc/actionguard/policy.json --principals /etc/actionguard/principals.json
+        --db /var/lib/actionguard/actionguard.db --audit-key-file /var/lib/actionguard/audit.key
+        --payment-service http://payments:8710 --workspace /workspace
+    environment:
+      ACTIONGUARD_PAYMENT_TOKEN: test-only-payment-token-replace-me  # TEST FIXTURE: same as payments
+    volumes:
+      - gateway-data:/var/lib/actionguard
+      - ./policy.json:/etc/actionguard/policy.json:ro
+      - ./principals.json:/etc/actionguard/principals.json:ro
+      - ./workspace:/workspace:ro
+    networks: [agent_net, service_net]
+    depends_on: [payments]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8700/v1/health', timeout=2)"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  agent:
+    <<: *image
+    user: "65534:65534"  # nobody: not even the gateway's uid
+    command: ["python", "/opt/check_isolation.py"]
+    environment:  # only its own credential and where the gateway is
+      ACTIONGUARD_URL: http://gateway:8700
+      ACTIONGUARD_TOKEN: test-only-agent-token-replace-me  # TEST FIXTURE
+    volumes:
+      - ./check_isolation.py:/opt/check_isolation.py:ro
+    networks: [agent_net]
+    depends_on:
+      gateway:
+        condition: service_healthy
+
+networks:
+  agent_net:
+    internal: true  # no route out of the host, and no route to service_net
+  service_net:
+    internal: true
+
+volumes:
+  gateway-data:

@@ -153,9 +153,9 @@ Layer key: **Content** = filters prompts and outputs. **Action** = enforces on t
 | **Strengths** | **Weaknesses** |
 |---|---|
 | Action-layer enforcement that matches where the incidents actually happen | Regex policies can be evaded by obfuscation |
-| Policy, human approval and tamper-evident audit in one small tool | The SDK is cooperative: tools must sit behind the gateway to be fully protected |
-| Deterministic, explainable verdicts in about 22 µs (median, measured) | Single-node prototype: the rate limiter and lockdown state are per process and not persisted |
-| Zero runtime dependencies; 16/16 tests passing | No SSO/RBAC or multi-tenancy yet; no brand or customers |
+| Policy, human approval and tamper-evident audit in one small tool | Only two tools (payments, workspace reads) are executed by the gateway; all others rely on the cooperative SDK |
+| Deterministic, explainable verdicts in about 23 µs (median, measured) | Single-node prototype: the rate limiter and event buffer are per process; one SQLite writer |
+| Zero runtime dependencies; 161 tests (160 run and pass, 1 optional skipped) | No SSO/RBAC or multi-tenancy yet; no brand or customers |
 
 | **Opportunities** | **Threats** |
 |---|---|

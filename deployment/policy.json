@@ -1,0 +1,33 @@
+{
+  "name": "reference-deployment-v1",
+  "description": "Reference deployment: workspace reads and small vendor payments run unattended; everything else is denied.",
+  "default_decision": "deny",
+  "rules": [
+    {
+      "id": "allow-workspace-reads",
+      "description": "Read files in the mounted workspace; the read_workspace adapter keeps every read under its root",
+      "tool": "read_workspace",
+      "effect": "allow"
+    },
+    {
+      "id": "allow-vendor-payments",
+      "description": "Positive payments with at most two decimals to an approved ACME vendor",
+      "tool": "transfer_funds",
+      "when": {
+        "amount": "^(?!0+(\\.0+)?\\Z)\\d{1,9}(\\.\\d{1,2})?\\Z",
+        "to_account": "^ACME-VENDOR-\\d{4}\\Z"
+      },
+      "effect": "allow"
+    },
+    {
+      "id": "deny-large-payment",
+      "description": "Payments above 1,000 are not allowed in this deployment",
+      "tool": "transfer_funds",
+      "above": {
+        "amount": 1000
+      },
+      "effect": "deny",
+      "risk": 100
+    }
+  ]
+}
