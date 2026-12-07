@@ -38,6 +38,8 @@ flowchart LR
 | I2 | `store.py`, `server.py`, `sdk.py` | `GatewayTests` (5) pass |
 | I3 | `actionguard/dashboard.html`, `demo/run_demo.py`, `demo/mock_tools.py`, `demo/tamper.py` | All 6 scenarios run with `--auto`; tampering detected |
 | I4 | Auth, expiry, input limits, `demo/claude_agent.py`, `docs/` | All 16 tests pass; system tests TC-16 to TC-30 pass; defects found in review fixed and re-tested (TC-31) |
+| I5 (v1.1) | Hardening issues #1 to #8: principals and roles, redaction, persisted lockdown, policy validation, packaging and CI, `eval/benchmark.py` | 69 tests (68 run, 1 optional skipped) pass in CI on Python 3.10 to 3.13 |
+| I6 | Issues #9 to #12: `executor.py`, `testservice.py`, `audit.py`, event replay, dashboard paging, `deployment/` | 161 tests (160 run and pass, 1 optional skipped); `deployment/check_isolation.py` 15/15; benchmark re-run with unchanged decisions |
 
 ---
 
@@ -233,7 +235,7 @@ $$E = a\,(\text{KLOC})^{b} \qquad D = c\,(E)^{d} \qquad P = E / D$$
 | Gaurav Ghodinde | LCB2023032 | CSB |
 | Pranay Naman Buradkar | LIT2023027 | IT |
 
-Guide: `<Guide Name>`. Institution: Indian Institute of Information Technology, Lucknow (IIIT Lucknow).
+Guide: Dr. Saurabh Shukla, Assistant Professor, Department of Information Technology. Institution: Indian Institute of Information Technology, Lucknow (IIIT Lucknow).
 
 ### Work packages
 

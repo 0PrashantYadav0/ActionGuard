@@ -10,11 +10,29 @@ score. Every decision goes into a tamper-evident (HMAC-authenticated, hash-chain
  (any LLM)               (enforcement point)  (HTTP API)  + risk scoring ├─ review → human approves / rejects
                                                                          └─ deny   → tool never runs
                                               │
-                                              ├─▶ Audit ledger (SHA-256 hash chain, SQLite)
+                                              ├─▶ Audit ledger (HMAC-authenticated hash chain, SQLite)
                                               └─▶ Live dashboard (SSE): feed, approvals, kill switch
 ```
 
 ![Dashboard](docs/images/dashboard.png)
+
+What it does:
+
+- **Policy check before every protected call**: JSON rules (allow, review, deny, flag) over the tool name and
+  arguments, an additive risk score, a kill switch and a per-agent rate limit. The SDK fails closed.
+- **Human review** with a deadline; an unanswered request is denied. Agents cannot approve their own requests.
+- **Gateway-owned execution** for `transfer_funds` and `read_workspace`: the gateway runs the approved snapshot
+  with its own credential, once per idempotency key, and records `succeeded`, `failed` or `uncertain`.
+- **Authenticated audit**: HMAC-SHA256 records under a key outside the database, MAC'd checkpoints to keep off
+  the host, and verification that reconciles the action table with the ledger.
+- **Live dashboard** that resumes its event stream by event id after a disconnect and keeps at most 500 rows.
+- **Isolated reference deployment** (Docker Compose) in which the agent can reach the payment service and the
+  gateway's files only through the gateway; 15 checks run inside the agent container.
+
+On a labelled benchmark of 151 tool calls the default policy intercepted all 108 attacks and denied no benign
+call, sending 46.4% of calls to a human. We wrote both the corpus and the policy, so treat these as an upper
+bound; the deny rules alone caught 1 of 9 obfuscated attacks, and the review default caught the rest. The engine
+decides in about 0.02 ms and a full SDK check over HTTP takes about 0.85 ms (`eval/results/results.md`).
 
 ## Quick start (Python 3.10+; the core has no third-party dependencies)
 
@@ -28,7 +46,7 @@ python3 demo/run_demo.py --scenario 2  # just one scenario
 
 python3 demo/tamper.py                 # edit the audit DB behind ActionGuard's back,
                                        # then click "Verify audit chain" in the dashboard
-python3 -m unittest discover -s tests -v   # 69 tests (1 skipped without the optional demo SDK)
+python3 -m unittest discover -s tests -v   # 161 tests (1 skipped without the optional demo SDK)
 python3 eval/benchmark.py              # labelled benchmark: detection, false positives, latency
 ```
 

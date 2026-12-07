@@ -6,7 +6,7 @@
 | **Domain** | AI Security / Cyber Security |
 | **Degree** | B.Tech: CS & AI (CSAI), CS & Business (CSB), Information Technology (IT). Final-year project |
 | **Team** | Prashant Kumar Yadav (LCI2023025, CSAI), Dishant Garg (LCB2023011, CSB), Gagan Mishra (LCI2023038, CSAI), Gaurav Ghodinde (LCB2023032, CSB), Pranay Naman Buradkar (LIT2023027, IT) |
-| **Guide** | `<Guide Name>`, `<Designation>` |
+| **Guide** | Dr. Saurabh Shukla, Assistant Professor, Department of Information Technology, IIIT Lucknow |
 | **Institution** | Indian Institute of Information Technology, Lucknow (IIIT Lucknow) |
 | **Academic year** | 2026–27 |
 
@@ -41,7 +41,7 @@ Existing guardrails mostly inspect prompts and completions. They do not sit on t
 3. Implement **additive risk scoring** (0–100) with configurable thresholds that can escalate or deny an action even when a rule allows it.
 4. Provide **human-in-the-loop** approval for high-impact actions, with an approval timeout that fails closed.
 5. Provide global safety controls: a **kill switch** (lockdown) and a **per-agent rate limit** against runaway loops.
-6. Record every decision in a **tamper-evident audit ledger** (SHA-256 hash chain) and expose an integrity-verification endpoint.
+6. Record every decision in a **tamper-evident audit ledger** (hash chain; HMAC-SHA256 records and external checkpoints since #11) and expose an integrity-verification endpoint.
 7. Provide a **client SDK** that makes protection a one-line decorator and **fails closed** if the gateway is unreachable.
 8. Provide a **live dashboard** for reviewers (action feed, approvals, chain verification, kill switch) using server-sent events.
 9. Separate privileges so that **an agent cannot approve its own request** (admin bearer token for all state-changing operations).
@@ -62,12 +62,17 @@ Existing guardrails mostly inspect prompts and completions. They do not sit on t
 
 ### Out of scope (future work)
 
-- Sandboxing or OS-level isolation of the tools themselves (the SDK is cooperative; see the threat model).
+> **Status (December 2026):** four items first planned as future work were built after version 1.1:
+> gateway-owned execution (#9), an isolated Docker Compose reference deployment with a TOCTOU-safe
+> workspace-read adapter (#10), HMAC-authenticated audit records with external checkpoints (#11), and
+> resumable live events with a bounded dashboard (#12). Per-principal credentials and roles came in 1.1.
+
+- Semantic normalisation and parsing of shell and SQL arguments before matching (issue #22); matching is regex/glob/numeric only.
+- End-to-end evaluation with live models on AgentDojo and InjecAgent (issue #23).
+- Gateway execution or isolation for tools other than `transfer_funds` and `read_workspace`; those still rely on the cooperative SDK (see the threat model).
 - Multi-node / horizontally scaled deployment, shared rate-limit state, Postgres backend.
-- Per-user reviewer identities, SSO, role-based access control; the prototype has one shared admin token.
-- Semantic or ML-based intent analysis of arguments; matching is regex/glob/numeric only.
+- SSO for reviewers.
 - SDKs for languages other than Python (the HTTP API itself is language-neutral).
-- External anchoring of the audit head hash (e.g. to a transparency log).
 
 ## 6. Proposed solution (summary)
 

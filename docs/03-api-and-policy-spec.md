@@ -57,10 +57,15 @@ The default policy (`acme-default-v2`) no longer allows: test runners and shell 
 ### 0.7 Gateway-owned execution (issue #9, after 1.1)
 
 Tools in the gateway's registry are executed by the gateway with its own downstream credential (design:
-[architecture §13](02-architecture.md#13-gateway-owned-execution-issue-9)). The only registered tool today
-is `transfer_funds` (`amount: number`, `to_account: string` required; `memo: string` optional), enabled by
+[architecture §13](02-architecture.md#13-gateway-owned-execution-issue-9)). Two tools can be registered:
+`transfer_funds` (`amount: number`, `to_account: string` required; `memo: string` optional), enabled by
 starting the gateway with `--payment-service URL` and the token in env `ACTIONGUARD_PAYMENT_TOKEN` (the
-gateway refuses to start with the flag and no token). Unregistered tools behave as before.
+gateway refuses to start with the flag and no token, or with a token that is not printable or has surrounding
+whitespace); and `read_workspace` (`path: string` required), enabled with `--workspace DIR` (issue #10,
+[architecture §14](02-architecture.md#14-isolated-reference-deployment-and-workspace-reads-issue-10)).
+`read_workspace` returns `{path, content, size, truncated}`; `content` passes through the same redaction as any
+execution result, so for a file that contains a secret `content` is masked and its length need not match
+`size` (the byte count read). Unregistered tools behave as before.
 
 - `POST /v1/actions` for a registered tool validates `args` against its schema: unknown or missing keys,
   wrong types (booleans are not numbers) or strings over 10,000 characters → `400`, nothing recorded.

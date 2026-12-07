@@ -498,7 +498,7 @@ function VERIFY():
 **Properties.**
 - Changing any field of record *i* changes its recomputed hash, so `VERIFY` stops at *i*.
 - An attacker who also rewrites `hash` for record *i* breaks the `prev_hash` link of record *i+1*. Hiding the edit requires recomputing every later hash.
-- Because the hash is unkeyed, an attacker with write access *can* recompute the whole chain, and deleting rows at the tail is not detected internally. Both are caught only if the head hash (returned by `/v1/audit/verify`) is recorded somewhere the attacker cannot write. That external anchoring is future work ([Threat model §7](04-threat-model.md#7-known-limitations)).
+- A v1 (unkeyed) hash can be recomputed by anyone with write access, and deleting rows at the tail is not detected internally. Since #11 new records are v2: the hash is an HMAC-SHA256 under a key kept outside the database, so a database-only attacker cannot recompute it, and a MAC'd checkpoint of the head kept off the host detects deletion of the records it covers. Verification also reconciles `actions.status` and `executions.state` with the ledger ([API spec §0.8](03-api-and-policy-spec.md)). Without a checkpoint, deletion of the newest records is still undetectable, and the `guarantee` field says so.
 - Appending runs under `Store.lock` inside a SQLite transaction, so two concurrent writers cannot read the same `prev` hash.
 
 ---
@@ -542,21 +542,21 @@ function VERIFY():
 
 ---
 
-## 12. Scalability path (future work)
+## 12. Scalability path
 
-None of the following is implemented. It is the planned evolution path.
+The "Future" column is still future work; the "Current" column records what has been built.
 
-| Concern | Current (v1.0) | Future |
+| Concern | Current (after #9 to #12) | Future |
 |---|---|---|
 | Storage | SQLite, one writer lock | PostgreSQL with row-level locking; audit chain in its own table or service |
 | Rate limiting | In-memory per process (`Engine._recent`) | Shared counter (e.g. Redis) so limits hold across gateway replicas |
-| Lockdown | In-memory flag, reset on restart | Persisted flag, loaded on startup and replicated |
-| Availability | Single process | Several stateless gateway replicas behind a load balancer |
-| Identity | Self-declared agent name; one admin token | Per-agent credentials (mTLS or signed tokens); reviewer SSO and RBAC |
-| Transport | Plain HTTP on loopback | TLS for remote deployment |
-| Enforcement | Cooperative SDK in the agent process | Tools behind the gateway (proxy/MCP gateway) or in a sandbox, so that the agent holds no raw credentials |
-| Audit | Internal hash chain | Periodic external anchoring of the head hash (transparency log, WORM storage) |
-| Expiry | Lazy, on GET / SSE keepalive | Background scheduler |
+| Lockdown | Persisted in `settings`, restored on start (1.1) | Replicated across gateway replicas |
+| Availability | Single process; event replay buffer in memory | Several gateway replicas behind a load balancer with shared event state |
+| Identity | Per-principal hashed tokens with roles (1.1) | mTLS or signed tokens; reviewer SSO |
+| Transport | Plain HTTP on loopback, or on an internal network in `deployment/` | TLS for remote deployment |
+| Enforcement | Gateway executes `transfer_funds` and `read_workspace` (#9), with an isolated reference deployment (#10); other tools use the cooperative SDK | Adapters for SQL, HTTP and shell; MCP proxy |
+| Audit | HMAC-authenticated chain, MAC'd checkpoints kept off the host by the operator, reconciliation (#11) | Automatic checkpoint export (transparency log, WORM storage); incremental verification from the last checkpoint |
+| Expiry | Background worker every second (1.1) | (done) |
 
 ---
 
@@ -676,8 +676,8 @@ container on every CI build and checks each of those, plus that the mediated `tr
 [deployment/README.md](../deployment/README.md).
 
 **Workspace-read adapter** (`executor.read_workspace`, registered with `--workspace DIR` as
-`read_workspace(path: string)`). Resolution never uses a path string the kernel could re-resolve
-differently later:
+`read_workspace(path: string)`). Only the root is opened by its path; below the root, resolution never uses
+a path string the kernel could re-resolve differently later, so it never re-resolves any component below the root:
 
 1. Refuse an empty path, a NUL byte, a leading `/`, or any `..` component; drop `.` and empty components.
 2. `os.open(root, O_RDONLY | O_DIRECTORY)`, then each directory component with
@@ -689,4 +689,7 @@ differently later:
 Because every step is relative to a descriptor already inside the root and no symlink is followed, a
 directory swapped for a symlink between the policy check and the read (or during the walk) makes the open
 fail instead of escaping. Every refusal raises `ExecutionFailed`, so the execution ends `failed`. `lookup`
-returns `None`: a read has no downstream effect, so an uncertain read reconciles to `failed`.
+returns `None`: a read has no downstream effect, so an uncertain read reconciles to `failed`. The returned
+`content` is redacted like any execution result, so a file containing a secret comes back masked and the length
+of `content` need not match `size`. A result over 64 KiB of canonical JSON is returned in full by `execute` but
+stored only as `{result_omitted, result_bytes, result_digest}`.
