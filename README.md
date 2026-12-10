@@ -159,7 +159,7 @@ deleted or rewritten records up to it. See the user manual §2.
 | `tests/` | Unit, integration and regression tests |
 | `docs/` | Synopsis, SRS, architecture, API/policy spec, threat model, test plan, project plan, market analysis, user manual |
 | `report/` | B.Tech project report (LaTeX) |
-| `presentation/` | Final-review slide deck and viva notes |
+| `presentation/` | Final-review slide deck (PPTX and PDF) |
 
 ## API summary
 
