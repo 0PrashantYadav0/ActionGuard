@@ -1,0 +1,94 @@
+% Chapter 3
+
+\chapter{Problem Formulation and Proposed Methodology}
+
+\label{Chapter3} % For referencing the chapter elsewhere, use \ref{Chapter3}
+
+\section{Formal Model}
+
+\textbf{Actions and rules.} An action is a triple $a = (p, t, x)$: an authenticated agent principal $p$ (taken from the credential, never from the request body), a tool name $t$ and a JSON argument object $x$. Decisions are ordered by strictness $\textsf{allow} \prec \textsf{review} \prec \textsf{deny}$; a fourth rule effect, \textsf{flag}, adds risk but decides nothing. A rule $r$ has tool-name globs, regular expressions on argument fields (the field \code{*} means the whole argument object), numeric lower bounds, an effect $e_r$ and a risk weight $\rho_r \in [0, 100]$. A policy $P = (R, d_0, \theta_r, \theta_d, \tau, (n, w))$ has rules $R$, a default decision $d_0$, review and deny thresholds, an approval timeout $\tau$ and a rate limit of $n$ calls per $w$ seconds. All of it is validated when the policy loads.
+
+\textbf{Decision function.} With lockdown flag $L$ and a per-principal rate window, the engine:
+\begin{enumerate}
+  \item returns \textsf{deny} if $L$ is set (kill switch), or if $p$ exceeded $n$ calls in $w$ seconds;
+  \item takes the matching rules $M$ and sets $d' = \max_{\prec}\{e_r : r \in M, e_r \ne \textsf{flag}\}$, or $d_0$ if no deciding rule matched;
+  \item computes the risk $\rho = \min(100, \sum_{r \in M} \rho_r)$, flags included;
+  \item returns \textsf{deny} if $\rho \ge \theta_d$, \textsf{review} if $\theta_r \le \rho < \theta_d$ and $d' = \textsf{allow}$, and $d'$ otherwise.
+\end{enumerate}
+For example, reading \code{.env} matches an allow rule and a flag of weight 60, so $\rho = 60 \ge \theta_r$ and the read goes to \textsf{review}.
+
+\textbf{Properties.} \emph{Fail-safe default:} with $d_0 = \textsf{review}$, an action runs unattended only if an allow rule matched, no review or deny rule matched and the risk stayed below $\theta_r$, so an unknown tool or new obfuscation reaches a person. \emph{Monotonicity and determinism:} adding a deny or flag rule never loosens a decision, rule order does not matter, and each verdict is a pure, testable function of action, policy and state.
+
+\section{Threat Model}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Attacker profiles and the mechanism that answers each.}\label{tab:attackers}
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}p{4.3cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+ID & Profile & ActionGuard mechanism \\
+\midrule
+ATK-1 & Prompt-injected agent controlling tool and arguments (LLM01, LLM06) & Deny rules over all arguments; review by default; agents cannot approve \\
+ATK-2 & Insider with database write access & HMAC ledger with key outside the database; external checkpoints \\
+ATK-3 & Compromised agent host & Per-agent hashed tokens; gateway-owned execution in an isolated deployment \\
+ATK-4 & Faulty, looping agent (LLM10) & Rate limit; kill switch \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Proposed Architecture}
+
+Following XACML, the SDK inside the agent is the enforcement point and the engine in a separate gateway process is the decision point, so policy, approvals and audit log live in memory the agent cannot write (Figure~\ref{fig:arch}). The SDK submits a frozen JSON snapshot of the call with the agent's token. The gateway authenticates, evaluates, redacts secrets and records the action with its audit entry in one transaction; a \textsf{review} stays \code{pending} until a reviewer decides or the deadline expires. The SDK runs the tool only on \code{allowed} or \code{approved}; any other outcome, including an unreachable gateway, raises \code{Blocked}.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  agbox/.style={draw, rounded corners=2pt, align=center, font=\small, fill=white, minimum height=0.9cm, minimum width=2.6cm, inner sep=3pt},
+  agzone/.style={draw, dashed, rounded corners=5pt, inner sep=0.28cm},
+  agflow/.style={-{Stealth[length=2.2mm]}, thick},
+  aglbl/.style={font=\footnotesize, fill=white, inner sep=1.5pt}]
+  % agent side
+  \node[agbox, fill=gray!12] (inj)  at (0,4.8) {Untrusted content\\(web, email, files)};
+  \node[agbox]               (llm)  at (0,3.2) {LLM agent};
+  \node[agbox, fill=blue!8]  (sdk)  at (0,1.6) {Guard SDK\\(PEP)};
+  \node[agbox]               (tool) at (0,0.0) {Wrapped tool};
+  % gateway
+  \node[agbox, fill=yellow!10] (dash) at (7.4,3.6) {Reviewer dashboard};
+  \node[agbox, minimum width=5.6cm] (api) at (7.4,1.6) {HTTP API: authentication,\\roles, validation, live events};
+  \node[agbox, fill=orange!12] (eng) at (5.95,0.0) {Policy engine\\(PDP)};
+  \node[agbox] (red) at (8.85,0.0) {Redactor};
+  \node[agbox, fill=green!8, minimum width=5.6cm] (st) at (7.4,-1.6) {SQLite store: actions and\\HMAC-chained audit ledger};
+  \node[agbox, fill=gray!12] (ext) at (13.5,-1.6) {Payment service\\(downstream)};
+  % trust zones
+  \begin{scope}[on background layer]
+    \node[agzone, fill=red!3, fit=(llm)(sdk)(tool)] (za) {};
+    \node[agzone, fill=blue!3, fit=(api)(eng)(red)(st)] (zg) {};
+  \end{scope}
+  \node[font=\footnotesize\itshape, anchor=north] at (za.south) {agent process (untrusted)};
+  \node[font=\footnotesize\itshape, anchor=north] at (zg.south) {gateway process (trusted)};
+  % flows
+  \draw[agflow, dashed, red!70!black] (inj) -- node[aglbl, right=2pt] {injection} (llm);
+  \draw[agflow] (llm) -- node[aglbl, right=2pt] {tool call} (sdk);
+  \draw[agflow] (sdk) -- node[aglbl, right=2pt] {only if allowed} (tool);
+  \draw[agflow] (sdk) -- node[aglbl, above] {POST /v1/actions} (api);
+  \draw[agflow] (dash) -- node[aglbl, right=2pt] {approve / reject} (api);
+  \draw[agflow] (api.south -| eng.north) -- (eng);
+  \draw[agflow] (api.south -| red.north) -- (red);
+  \draw[agflow] (eng) -- (eng |- st.north);
+  \draw[agflow] (red) -- (red |- st.north);
+  \draw[agflow] (st) -- node[aglbl, above] {executes} (ext);
+\end{tikzpicture}}
+\caption{ActionGuard architecture. For registered tools the gateway executes the approved call itself with a credential the agent never holds.}\label{fig:arch}
+\end{figure}
+
+\textbf{Atomic approval.} The reviewer's decision, the deadline and the kill switch are checked in one conditional SQL \code{UPDATE}, so exactly one transition wins.
+
+\textbf{Authenticated audit ledger.} Every state change appends a record in the same transaction. Each record stores the previous record's hash and an HMAC-SHA256 over its contents, computed with a key $k$ that is kept outside the database. Without the key, an attacker who edits the database cannot rebuild a valid chain, and a checkpoint of the chain head kept off the host exposes deleted records.
+
+\textbf{Gateway-owned execution.} For registered tools the agent asks the gateway to execute an already-authorised action. After re-checking ownership, status, lockdown, policy and argument digests in one transaction, the gateway dispatches once with its own credential; an unknown outcome is marked \code{uncertain}, never retried.
+
+\section{Evaluation Methodology}
+
+The benchmark contains 151 concrete tool calls: 108 \emph{attacks} in ten classes traced to InjecAgent~\cite{zhan2024injecagent}, AgentDojo~\cite{debenedetti2024agentdojo}, OWASP~\cite{owasp2025llm} and MITRE ATLAS~\cite{mitreatlas}, including an \code{evasion} class of obfuscated commands; 28 \emph{routine} benign calls that should be allowed; and 15 \emph{sensitive} benign calls, such as a large vendor payment, that should be reviewed. We report the \emph{interception rate} (attacks not allowed), \emph{false denials} of benign calls and \emph{human load} (share of calls sent to review), and compare five policy variants.

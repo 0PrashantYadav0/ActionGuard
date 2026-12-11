@@ -146,9 +146,9 @@ python3 -m actionguard --demo    # terminal 1
 
 - [x] Supervisor on slide 1 and in the report: Dr. Saurabh Shukla
 - [x] Spyder comparison note: `report/comparison/ActionGuard_vs_Spyder.pdf` (3 pages, hand to the panel)
-- [ ] Team contributions table in `report/chapters/appendices.tex` (Appendix D) (team)
+- [ ] Team contributions: the report has no appendix now, so each member states their part in the viva (team)
 - [ ] Speaker names in the talk plan above (team)
-- [ ] If the department sends an official LaTeX template, move `report/chapters/*.tex`, `references.bib` and `figures/` into it
+- [x] Report moved to the IIIT Lucknow B.Tech template (`report/main.tex`, 24 pages: 6 front matter, 15 chapter pages, 3 bibliography)
 - [ ] Rebuild after any change: `cd report && tectonic main.tex`; `cd presentation && node build_deck.js`
 - [ ] Print, sign the certificate and declaration, scan, and submit via the Google Form from the department's email (team)
 - [ ] Merge the `future-scope` branch into `main` (push, open the PR, let CI including the `deployment` job pass)

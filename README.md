@@ -158,7 +158,7 @@ deleted or rewritten records up to it. See the user manual §2.
 | `eval/` | Labelled benchmark of agent tool calls and its runner |
 | `tests/` | Unit, integration and regression tests |
 | `docs/` | Synopsis, SRS, architecture, API/policy spec, threat model, test plan, project plan, market analysis, user manual |
-| `report/` | B.Tech project report (LaTeX) |
+| `report/` | B.Tech project report (LaTeX, IIIT Lucknow format) and the Spyder comparison note |
 | `presentation/` | Final-review slide deck and viva notes |
 
 ## API summary

@@ -1,9 +1,10 @@
 *.aux
 *.log
-*.bbl
-*.blg
 *.out
 *.toc
 *.lof
 *.lot
+*.blg
+*.bbl
+*.xdv
 main.pdf

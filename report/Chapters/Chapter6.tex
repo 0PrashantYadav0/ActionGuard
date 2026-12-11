@@ -1,0 +1,17 @@
+% Chapter 6
+
+\chapter{Conclusion} % Main chapter title
+
+\label{Chapter6} % For referencing  use \ref{Chapter5}
+
+This project showed that a deterministic, auditable policy can be enforced on every action an AI agent attempts, regardless of which model or prompt produced it, at under a millisecond per action and without trusting the model's judgement: decisions are made by deterministic code and an accountable human. On a 151-case benchmark it intercepted all 108 attacks and denied no benign call, and the ablation showed that review-by-default provides most of that protection.
+
+\textbf{Limitations.} Only two tools are gateway-executed; others rely on the cooperative SDK. Deny rules are regular expressions that obfuscation defeats. Detecting deletion of the newest audit records needs a checkpoint kept off the host. One SQLite lock limits a gateway to about 1,700 actions per second. The benchmark figures are an upper bound because we wrote both corpus and policy.
+
+\textbf{Future scope.}
+\begin{enumerate}
+  \item Parse shell commands and SQL before rules match, and send unresolvable constructs such as \code{eval} to review.
+  \item Run ActionGuard inside the AgentDojo and InjecAgent loops~\cite{debenedetti2024agentdojo,zhan2024injecagent} with live models and a frozen policy.
+  \item Add gateway-executed adapters for SQL, HTTP and shell, and an MCP proxy~\cite{mcp2025security} so any agent is mediated without code changes.
+  \item Scale out with PostgreSQL, shared rate-limit state and single sign-on for reviewers.
+\end{enumerate}
