@@ -1,0 +1,68 @@
+% Chapter Template
+
+\chapter{System Design and Implementation} % Main chapter title
+
+\label{Chapter4}
+
+\section{Technology and Module Structure}
+
+A security component's dependencies are part of its attack surface, so the core uses only the Python 3.10+ standard library: \code{ThreadingHTTPServer} for the gateway, SQLite~\cite{sqlitedocs} so that a state change and its audit record commit in one transaction, Server-Sent Events for live updates, and \code{hmac} for the ledger. Table~\ref{tab:modules} lists the modules. Only \code{sdk.py} runs inside the agent, and \code{engine.py} performs no I/O, so the decision logic is tested without a server.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Main files of the \texttt{actionguard} package.}\label{tab:modules}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{3.0cm}r>{\raggedright\arraybackslash}X@{}}
+\toprule
+File & Lines & Responsibility \\
+\midrule
+\code{engine.py} & 193 & Policy validation; evaluation, rate limit, lockdown \\
+\code{store.py} & 491 & SQLite state, HMAC audit ledger, checkpoints, executions \\
+\code{server.py} & 683 & Roles, gateway logic, HTTP API, sessions, event stream \\
+\code{executor.py} & 178 & Registered tools: payment and workspace-read adapters \\
+\code{sdk.py} & 223 & Client SDK: \code{check}, \code{protect}, \code{execute} \\
+\code{redact.py} & 32 & Removes secrets before storage or display \\
+\code{dashboard.html} & 416 & Reviewer and admin console \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Policy Language}
+
+A policy is one JSON file; Listing~\ref{lst:policy} shows three of the 19 default rules.
+
+\begin{lstlisting}[caption={Excerpt from \texttt{policies/default.json}.}, label={lst:policy}]
+{ "name": "acme-default-v2", "default_decision": "review",
+  "review_threshold": 50, "deny_threshold": 90,
+  "rules": [
+    {"id": "allow-internal-email", "tool": "send_email",
+     "when": {"to": "^[^,;\\s]+@acme\\.com$"}, "effect": "allow"},
+    {"id": "review-large-payment", "tool": "transfer_funds",
+     "above": {"amount": 1000}, "effect": "review", "risk": 40},
+    {"id": "flag-env-file", "tool": "*",
+     "when": {"*": "\\.env\\b"}, "effect": "flag", "risk": 60} ] }
+\end{lstlisting}
+
+The first rule is an anchored allow-list, so \code{"evil@attacker.io, cfo@acme.com"} does not match and falls to review. The default policy allows workspace reads, a fixed list of read-only shell commands, read-only API calls, internal email and payments to known vendors; denies destructive shell and SQL, piping downloads into a shell, credential files and secrets in outbound data; and flags force pushes, unknown domains and \code{sudo}. Everything else goes to review.
+
+\section{API, Authentication and Dashboard}
+
+Agents, reviewers and admins authenticate with bearer tokens whose SHA-256 hashes are stored in a principals file. Identity always comes from the credential: an agent submitting under another name receives HTTP 403, reviewers cannot submit actions, and only an admin can engage the kill switch or reload a policy.
+
+For example, a 25,000 payment to an approved vendor matches an allow rule and \code{review-large-payment}; the strictest effect wins, so it becomes \code{pending}. The dashboard (Figure~\ref{fig:dash}) shows it instantly with its risk, matched rules and redacted arguments; the reviewer approves and the waiting SDK runs the payment. Had nobody acted within 120\,s, the action would have expired and the SDK would have raised \code{Blocked}. The dashboard uses an \code{HttpOnly} session cookie with a CSRF check.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.78\linewidth]{Images/dashboard.png}
+\caption{Reviewer console: live feed, a pending payment awaiting approval, and audit-chain verification.}\label{fig:dash}
+\end{figure}
+
+\section{Security Hardening and Reference Deployment}
+
+An internal review of version~1.0 found eight high-priority defects, all fixed in version~1.1 with 42 regression tests. Among them: a race in shared SQLite access returned \code{None} to 9 of 1,000 concurrent callers; agents could claim any name; secrets in blocked requests were stored; and an approval could race its deadline.
+
+In the reference deployment (\code{deployment/docker-compose.yml}) the payment service sits only on \code{service\_net}, the agent only on \code{agent\_net}, and the gateway on both; both networks are internal. Only the gateway holds the service token, audit key and database, and the agent runs unprivileged with only its own gateway token. A workspace-read adapter opens each path component with \code{O\_NOFOLLOW}, so links and races cannot escape the workspace.
+
+\section{Testing}
+
+The suite has 161 unit, integration, regression and concurrency tests, run by GitHub Actions on Python 3.10 to 3.13 along with the benchmark and the isolation check.

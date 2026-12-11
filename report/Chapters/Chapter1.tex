@@ -1,0 +1,34 @@
+% Chapter 1
+
+\chapter{Introduction}
+
+\label{Chapter1}
+
+When a chat model gives a wrong answer, a person reads it and can ignore it. An agent that calls tools has no such buffer: when it is wrong, a file is deleted, a table is dropped, an email leaves the organisation or money moves, and the effect is in the world before anyone looks at it. This report describes ActionGuard, a system that checks each such action before it runs and lets a person decide the cases a fixed policy should not decide alone.
+
+\section{Background and Motivation}
+
+ReAct~\cite{yao2023react} turned language models into agents that alternate reasoning with actions, and Toolformer~\cite{schick2023toolformer} showed that a model can learn when to call an API and with what arguments. Today's agents run a simple loop: the model emits a structured tool call (a tool name plus arguments) and the runtime executes it. With the Model Context Protocol (MCP)~\cite{mcp2025security}, agents routinely run shell commands, SQL, email and payments.
+
+This exposes a structural weakness. An LLM reads instructions and data in the same context and cannot reliably tell them apart, so a web page, email or tool output can carry instructions the model then follows. Greshake et al.\ named this \emph{indirect prompt injection}~\cite{greshake2023indirect}. Measured attack success is high: 24--47\% for a ReAct GPT-4 agent on InjecAgent~\cite{zhan2024injecagent} and about 57.7\% for GPT-4o on AgentDojo~\cite{debenedetti2024agentdojo}. Harm also occurs with no attacker: on ToolEmu's benign but underspecified tasks even the safest agent took a risky action in 23.9\% of cases~\cite{ruan2024toolemu}. Real incidents follow the same pattern. In July 2025 a coding agent deleted a production database during a code freeze~\cite{techtarget2025replit}, and in each such case the damage came from a single tool call that no policy or person examined.
+
+Adoption is outpacing control. Gartner predicts that 40\% of enterprise applications will include AI agents by the end of 2026~\cite{gartner2025apps}, while in a SailPoint survey 80\% of organisations said their agents had already taken unintended actions and only 44\% had policies to secure them~\cite{sailpoint2025}. OWASP's guidance on Excessive Agency (LLM06) recommends exactly what is missing: human approval for high-impact actions, and authorisation in downstream systems rather than in the LLM~\cite{owasp2025llm}. A tool call from a model should therefore be treated as a request from an untrusted party and checked, as a reference monitor~\cite{anderson1972} checks every access, at the point of execution.
+
+\section{Problem Statement}
+
+An agent with principal $p$ proposes actions $a_i = (p, t_i, x_i)$, where $t_i$ is a tool name and $x_i$ its arguments; some are harmful and the model cannot be relied on to say which. The problem is to design a decision function $d(a_i, P, s) \in \{\textsf{allow}, \textsf{deny}, \textsf{review}\}$, evaluated before any protected tool executes, that depends only on the action, an operator-written policy $P$ and gateway state $s$, never on the model or its stated reasons. A \textsf{review} must be resolved by a human whose authority the agent does not hold and must become \textsf{deny} on timeout. Every failure must end with the tool not running, every decision must be recorded tamper-evidently, and routine work must proceed with negligible added latency.
+
+\section{Objectives}
+
+\begin{enumerate}
+  \item Mediate every protected tool call through a gateway, failing closed on every error.
+  \item Provide a declarative JSON policy (tool globs, argument regular expressions, numeric bounds, four effects) with an additive 0--100 risk score.
+  \item Hold uncertain calls for time-bounded human review that agent credentials can never approve, with a kill switch and per-agent rate limit.
+  \item Record every decision in an HMAC-authenticated, hash-chained audit ledger with secrets redacted.
+  \item For registered tools, let the gateway hold the credential and execute the call in a deployment the agent cannot bypass.
+  \item Evaluate on a labelled benchmark traced to published attack taxonomies, with latency under 10~ms (engine) and 50~ms (end to end).
+\end{enumerate}
+
+\section{Scope and Organisation}
+
+The project covers a single-host gateway, policy engine, Python SDK, SQLite audit store, reviewer dashboard, two gateway-executed tools, a Docker Compose reference deployment and the benchmark. Prompt-injection detection, semantic parsing of shell and SQL, and live-model evaluation are out of scope. Chapter~\ref{Chapter2} reviews related work, Chapter~\ref{Chapter3} formalises the problem and the method, Chapter~\ref{Chapter4} describes the implementation, Chapter~\ref{Chapter5} reports results and Chapter~\ref{Chapter6} concludes.

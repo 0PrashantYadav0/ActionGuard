@@ -1,0 +1,45 @@
+% Chapter 2
+
+\chapter{Literature Review} %chapter title
+
+\label{Chapter2} % For referencing  use \ref{Chapter2}
+
+\section{Prompt Injection and Agent Benchmarks}
+
+Greshake et al.\ showed that an attacker who plants instructions in content an LLM application later retrieves can steer which APIs it calls without ever talking to the model~\cite{greshake2023indirect}. OWASP ranks prompt injection first among LLM risks (LLM01) and notes that it is unclear whether fool-proof prevention exists~\cite{owasp2025llm}; MITRE ATLAS lists it as technique AML.T0051~\cite{mitreatlas}. If injection cannot be reliably stopped at the input, what remains is to limit what an injected agent can do.
+
+InjecAgent~\cite{zhan2024injecagent} (1,054 cases) and AgentDojo~\cite{debenedetti2024agentdojo} (629 security cases over email, Slack, travel and banking) measure how often injected agents take harmful actions; R-Judge~\cite{yuan2024rjudge} shows that even the best LLM judges unsafe agent behaviour correctly only 74\% of the time. AgentDojo also found that a tool filter, which fixes the allowed tools before untrusted data is read, cut attack success to 6.84\% without hurting utility. Its limit is that in 17\% of cases the tools the task legitimately needs suffice for the attack: a filter on tool \emph{names} cannot help there, but a check on tool \emph{arguments}, such as an email's recipient or a transfer's amount, still can.
+
+\section{Existing Defences}
+
+\textbf{Model-side defences} such as NeMo Guardrails~\cite{rebedea2023nemo}, Llama Guard~\cite{inan2023llamaguard}, Spotlighting~\cite{hines2024spotlighting} and StruQ~\cite{chen2025struq} filter, mark or retrain around text. They depend on model behaviour, so they lower the probability of a bad outcome without bounding it.
+
+\textbf{System-level defences} assume the model may be compromised. CaMeL~\cite{debenedetti2025camel} turns the trusted query into a program with capability tracking, but the agent must run inside its custom interpreter. Progent~\cite{shi2025progent} enforces deterministic argument-level privilege rules on every tool call, but relies on an LLM to write the policy and involves a human only when privileges widen. Industry tools provide either deterministic rules (Invariant Guardrails~\cite{invariantguardrails}) or human approval of decorated functions (HumanLayer~\cite{humanlayer}), not both.
+
+\textbf{Foundations.} ActionGuard borrows from access control: the reference monitor that mediates every access~\cite{anderson1972}; Saltzer and Schroeder's least privilege, complete mediation, fail-safe defaults and separation of privilege~\cite{saltzer1975}; and XACML's split between a Policy Enforcement Point and a Policy Decision Point with a deny-overrides rule~\cite{oasis2013xacml}. For the audit trail, linked hashes~\cite{haber1991} must be keyed, since anyone with write access can recompute an unkeyed chain~\cite{schneier1999}.
+
+\section{Comparison and Research Gap}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Comparison of defences. \checkmark\ = provided, $\circ$ = partial, $\times$ = not provided.}
+\label{tab:lit-compare}
+\newcolumntype{C}{>{\centering\arraybackslash}X}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.1cm}CCCCC@{}}
+\toprule
+Approach & Model-agnostic & Determ\-inistic & Checks args & Human review & Audit \\
+\midrule
+Llama Guard & \checkmark & $\times$ & $\times$ & $\times$ & $\times$ \\
+NeMo Guardrails & \checkmark & $\circ$ & $\circ$ & $\times$ & $\times$ \\
+CaMeL & $\circ$ & \checkmark & \checkmark & $\times$ & $\times$ \\
+Progent & \checkmark & \checkmark & \checkmark & $\circ$ & $\times$ \\
+Invariant & \checkmark & \checkmark & \checkmark & $\times$ & $\times$ \\
+HumanLayer & \checkmark & $\circ$ & $\circ$ & \checkmark & $\times$ \\
+\midrule
+\textbf{ActionGuard} & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+As Table~\ref{tab:lit-compare} shows, no reviewed system combines, in one model-agnostic component: (G1) a deterministic decision over tool names \emph{and} argument values from an operator-readable policy; (G2) uncertain calls held for a separately authenticated human and denied on timeout, as OWASP LLM06 asks; (G3) a kill switch and rate limit; (G4) a tamper-evident record of every decision; and (G5) an evaluation on published attack classes that also reports the cost on benign calls. ActionGuard is designed to fill this gap.

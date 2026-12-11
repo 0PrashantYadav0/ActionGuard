@@ -1,187 +1,82 @@
-% ActionGuard: B.Tech project report. Build: tectonic main.tex  (or latexmk -pdf main.tex)
-% Front matter is a standard B.Tech layout; if the department issues its own template,
-% move chapters/*.tex, references.bib and figures/ into it unchanged.
-\documentclass[12pt,a4paper,oneside]{report}
+% ActionGuard B.Tech project report, IIIT Lucknow format (BTech_Proj_Report_Format).
+% Build: tectonic main.tex   (or: pdflatex main && bibtex main && pdflatex main && pdflatex main)
+\documentclass[12pt, a4paper, oneside, openany]{book}
 
-\usepackage[a4paper,left=1.5in,right=1in,top=1in,bottom=1in]{geometry}
+\usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
-\usepackage{lmodern}
-\usepackage{microtype}
-\usepackage{setspace}
-\usepackage{graphicx}
-\usepackage{booktabs}
-\usepackage{tabularx}
-\usepackage{longtable}
-\usepackage{multirow}
-\usepackage{array}
-\usepackage{amsmath,amssymb}
+\usepackage{mathpazo}
 \usepackage{algorithm}
 \usepackage{algpseudocode}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{float}
+\usepackage{multirow}
+\usepackage{multicol}
+\usepackage{pgfplots}
+\usetikzlibrary{patterns}
+\usepackage{emptypage}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usepackage[square,numbers]{natbib}
+\bibliographystyle{abbrvnat}
+
+% Additions for this report's content (tables, figures, code).
+\usepackage{graphicx}
+\usepackage{xurl}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
 \usepackage{xcolor}
 \usepackage{listings}
 \usepackage{caption}
-\usepackage{subcaption}
-\usepackage{enumitem}
-\usepackage{fancyhdr}
-\usepackage{tikz}
-\usetikzlibrary{positioning,arrows.meta,shapes.geometric,shapes.multipart,fit,backgrounds,calc}
-\usepackage{cite}
-\usepackage[hyphens]{url}
-\Urlmuskip=0mu plus 1mu
-\usepackage[hidelinks]{hyperref}
-
-\onehalfspacing
-\setlength{\parskip}{0.4em}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\pgfplotsset{compat=1.18}
+\hypersetup{hidelinks}
 \captionsetup{font=small,labelfont=bf}
-\graphicspath{{figures/}}
-\setlist{itemsep=0.15em,topsep=0.3em}
 \setlength{\emergencystretch}{3em}
-\tolerance=1500
-
-\definecolor{codebg}{HTML}{F6F6F4}
-\definecolor{codekw}{HTML}{2A5DB0}
-\definecolor{codestr}{HTML}{A0522D}
-\definecolor{codecom}{HTML}{6B6B6B}
-\lstset{basicstyle=\ttfamily\footnotesize,backgroundcolor=\color{codebg},frame=single,rulecolor=\color{black!15},
-  keywordstyle=\color{codekw}\bfseries,stringstyle=\color{codestr},commentstyle=\color{codecom}\itshape,
-  breaklines=true,columns=fullflexible,showstringspaces=false,xleftmargin=4pt,xrightmargin=4pt,
-  literate={→}{{$\rightarrow$}}1 {—}{{---}}1 {–}{{--}}1 {≥}{{$\geq$}}1 {≤}{{$\leq$}}1 {✔}{{\checkmark}}1 {✖}{{$\times$}}1}
-\lstdefinelanguage{json}{morestring=[b]",literate={:}{{\textcolor{codekw}{:}}}1}
-
-\pagestyle{fancy}
-\fancyhf{}
-\fancyhead[L]{\small\nouppercase{\leftmark}}
-\fancyhead[R]{\small ActionGuard}
-\fancyfoot[C]{\thepage}
-\renewcommand{\headrulewidth}{0.4pt}
-\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\thepage}\renewcommand{\headrulewidth}{0pt}}
 
 \newcommand{\code}[1]{\texttt{#1}}
-\newcommand{\projtitle}{ActionGuard: An Execution Firewall for AI Agents}
+% Slightly tighter gaps between chapter entries so the contents fit on one page.
+\usepackage{etoolbox}
+\makeatletter
+\patchcmd{\l@chapter}{\vskip 1.0em \@plus\p@}{\vskip 0.5em \@plus\p@}{}{\PackageWarning{report}{toc patch failed}}
+\makeatother
+\lstset{basicstyle=\ttfamily\footnotesize,frame=single,rulecolor=\color{black!25},
+  breaklines=true,columns=fullflexible,showstringspaces=false}
 
 \begin{document}
 
-% ---------------------------------------------------------------- title page
-\begin{titlepage}
-\centering
-{\Large\bfseries B.Tech Project Report\par}
-\vspace{1.2cm}
-{\LARGE\bfseries ActionGuard\par}
-\vspace{0.3cm}
-{\Large An Execution Firewall for AI Agents\par}
-\vspace{1.2cm}
-{\normalsize Submitted in partial fulfilment of the requirements for the degree of\par}
-\vspace{0.2cm}
-{\large\bfseries Bachelor of Technology\par}
-\vspace{1.0cm}
-{\normalsize by\par}
-\vspace{0.3cm}
-\begin{tabular}{ll}
-Prashant Kumar Yadav & LCI2023025 (CS \& AI)\\
-Dishant Garg & LCB2023011 (CS \& Business)\\
-Gagan Mishra & LCI2023038 (CS \& AI)\\
-Gaurav Ghodinde & LCB2023032 (CS \& Business)\\
-Pranay Naman Buradkar & LIT2023027 (Information Technology)\\
-\end{tabular}
-\vspace{1.0cm}
+    \sloppy
 
-{\normalsize Under the supervision of\par}
-\vspace{0.2cm}
-{\large \textbf{Dr.~Saurabh Shukla}\par}
-{\normalsize Assistant Professor, Department of Information Technology\par}
-\vfill
-{\large\bfseries Indian Institute of Information Technology, Lucknow\par}
-{\normalsize December 2026\par}
-\end{titlepage}
 
-\pagenumbering{roman}
+    \frontmatter
 
-% ---------------------------------------------------------------- certificate
-\chapter*{Certificate}
-\addcontentsline{toc}{chapter}{Certificate}
-This is to certify that the project report entitled \textbf{``\projtitle''}, submitted by Prashant Kumar Yadav (LCI2023025), Dishant Garg (LCB2023011), Gagan Mishra (LCI2023038), Gaurav Ghodinde (LCB2023032) and Pranay Naman Buradkar (LIT2023027) to the Indian Institute of Information Technology, Lucknow, in partial fulfilment of the requirements for the award of the degree of Bachelor of Technology, is a record of work carried out by them under my supervision during the academic year 2026--27. To the best of my knowledge, the work has not been submitted elsewhere for the award of any other degree or diploma.
+    \input{frontstuff.tex}
 
-\vspace{2.5cm}
-\noindent\begin{tabular}{@{}l}
-\rule{6cm}{0.4pt}\\
-\textbf{Dr.~Saurabh Shukla}\\
-Assistant Professor, Department of Information Technology\\
-Indian Institute of Information Technology, Lucknow\\
-Date: \rule{3cm}{0.4pt}
-\end{tabular}
+    \pagestyle{plain}
 
-% ---------------------------------------------------------------- declaration
-\chapter*{Declaration}
-\addcontentsline{toc}{chapter}{Declaration}
-We declare that this report presents our own work and ideas in our own words. Where we have used the ideas, words, data or software of others, we have cited and referenced the original sources. We have not misrepresented, fabricated or falsified any idea, data, fact or source in this submission. All experimental results reported in Chapter~\ref{ch:results} were produced by the scripts in the project repository and can be regenerated with the commands given in Appendix~\ref{app:repro}.
+    \tableofcontents
 
-\vspace{1.5cm}
-\noindent
-\begin{tabular}{@{}>{\raggedright\arraybackslash}p{8cm}p{5.5cm}@{}}
-Prashant Kumar Yadav (LCI2023025) & \rule{5cm}{0.4pt}\\[1.1cm]
-Dishant Garg (LCB2023011) & \rule{5cm}{0.4pt}\\[1.1cm]
-Gagan Mishra (LCI2023038) & \rule{5cm}{0.4pt}\\[1.1cm]
-Gaurav Ghodinde (LCB2023032) & \rule{5cm}{0.4pt}\\[1.1cm]
-Pranay Naman Buradkar (LIT2023027) & \rule{5cm}{0.4pt}\\
-\end{tabular}
+    \clearpage
 
-\vspace{1cm}
-\noindent Place: Lucknow \hfill Date: \rule{3cm}{0.4pt}
+    %--------------------------------------------------------------------------------------
+    %	THESIS CONTENT - CHAPTERS
+    %--------------------------------------------------------------------------------------
+    \mainmatter
 
-% ---------------------------------------------------------------- acknowledgement
-\chapter*{Acknowledgement}
-\addcontentsline{toc}{chapter}{Acknowledgement}
-We thank our supervisor, Dr.~Saurabh Shukla, for guidance throughout the project, for reviewing our designs at each stage, and for pushing us to state the limits of our claims as clearly as the claims themselves. We thank the faculty of IIIT Lucknow for the courses in computer security, operating systems and software engineering on which this work builds, and the review panels whose feedback at each project review shaped the hardening work described in Chapter~\ref{ch:design}. We also thank the authors of the open benchmarks and standards cited in this report, especially InjecAgent, AgentDojo, the OWASP Top~10 for LLM Applications and MITRE ATLAS, whose public taxonomies made a grounded evaluation possible.
+    \setcounter{page}{1}
 
-% ---------------------------------------------------------------- abstract
-\chapter*{Abstract}
-\addcontentsline{toc}{chapter}{Abstract}
-\input{chapters/abstract}
+    \def\thepage{\arabic{page}}
 
-\tableofcontents
-\listoffigures
-\listoftables
+    \include{Chapters/Chapter1}
+    \include{Chapters/Chapter2}
+    \include{Chapters/Chapter3}
+    \include{Chapters/Chapter4}
+    \include{Chapters/Chapter5}
+    \include{Chapters/Chapter6}
 
-\chapter*{List of Abbreviations}
-\addcontentsline{toc}{chapter}{List of Abbreviations}
-\begin{tabular}{@{}p{2.6cm}p{11cm}@{}}
-API & Application Programming Interface\\
-ASR & Attack Success Rate\\
-CI & Continuous Integration\\
-CSRF & Cross-Site Request Forgery\\
-CSP & Content Security Policy\\
-HITL & Human in the Loop\\
-HMAC & Hash-based Message Authentication Code\\
-LLM & Large Language Model\\
-MAC & Message Authentication Code\\
-MCP & Model Context Protocol\\
-OWASP & Open Worldwide Application Security Project\\
-PDP & Policy Decision Point\\
-PEP & Policy Enforcement Point\\
-SDK & Software Development Kit\\
-SSE & Server-Sent Events\\
-STRIDE & Spoofing, Tampering, Repudiation, Information disclosure, Denial of service, Elevation of privilege\\
-TOCTOU & Time of Check to Time of Use\\
-XACML & eXtensible Access Control Markup Language\\
-\end{tabular}
-
-\cleardoublepage
-\pagenumbering{arabic}
-
-\include{chapters/ch1-introduction}
-\include{chapters/ch2-literature}
-\include{chapters/ch3-methodology}
-\include{chapters/ch4-implementation}
-\include{chapters/ch5-results}
-\include{chapters/ch6-conclusion}
-
-\cleardoublepage
-\phantomsection
-\addcontentsline{toc}{chapter}{References}
-\bibliographystyle{IEEEtran}
-\bibliography{references}
-
-\appendix
-\include{chapters/appendices}
+    \clearpage
+    \phantomsection
+    \addcontentsline{toc}{chapter}{Bibliography}
+    \bibliography{Ref}
 
 \end{document}

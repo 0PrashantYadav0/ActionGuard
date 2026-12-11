@@ -1,6 +1,8 @@
 """Charts for the report from eval/results/results.json. Needs matplotlib (not a runtime dependency).
 
-    pip install matplotlib && python3 eval/plots.py      # writes report/figures/*.pdf and *.png
+    pip install matplotlib && python3 eval/plots.py      # writes eval/results/figures/*.pdf and *.png
+
+The report uses per_class.pdf: copy it to report/Images/ after a re-run.
 """
 import json
 from pathlib import Path
@@ -12,7 +14,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 RES = json.loads((ROOT / "eval" / "results" / "results.json").read_text())
-FIG = ROOT / "report" / "figures"
+FIG = ROOT / "eval" / "results" / "figures"
 SURFACE, INK, MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
 S1, S2, S3 = "#2a78d6", "#eb6834", "#1baf7a"  # validated categorical slots 1-3 (light)
 

@@ -1,0 +1,12 @@
+\chapter*{ABSTRACT}
+
+AI agents built on large language models now run shell commands, query databases, send email and make payments. A single harmful tool call, caused by a prompt injection or a plain mistake, can do irreversible damage, and filters that only inspect the model's text do not see it.
+
+This project presents \textbf{ActionGuard}, an execution firewall that checks every tool call before it runs. A local gateway evaluates the call against declarative JSON rules and a risk score, and returns \textsf{allow}, \textsf{deny} or \textsf{review}. Calls under review wait for a human and are denied if nobody answers in time. A kill switch and rate limit stop runaway agents, and every decision is recorded in a tamper-evident audit log.
+
+On a benchmark of 151 tool calls built from published attack taxonomies, ActionGuard intercepted all 108 attacks, blocked no legitimate call, and added under 1~ms per check.
+
+\vspace{0.5cm}
+\noindent\textbf{Keywords:} AI agents, prompt injection, tool use, access control, human-in-the-loop, audit logging
+
+\clearpage

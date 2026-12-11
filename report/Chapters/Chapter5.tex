@@ -1,0 +1,69 @@
+% Chapter 5
+
+\chapter{Results and Discussion} % Main chapter title
+
+\label{Chapter5} % For referencing  use \ref{Chapter5}
+
+\section{Setup and Functional Verification}
+
+All measurements ran on one Apple M1 laptop (8~GB RAM, Python 3.15.2) over loopback, matching the intended single-host deployment, with the default policy \code{acme-default-v2} (19 rules). Of the 161 tests, 160 passed and one optional demo test was skipped. In six scripted scenarios, routine work was allowed; an injected attempt to read \code{\~{}/.ssh/id\_rsa} and post an AWS key out, \code{rm -rf /} and \code{DROP TABLE} were denied; a 25,000 payment waited for approval; and the rate limit and kill switch behaved as configured. Editing one database record made audit verification fail at exactly that record, and the leaked AWS key was stored only as \code{[REDACTED:aws-key]}.
+
+\section{Decision Quality}
+
+Under the default policy none of the 108 attacks would have run unattended: 53 (49.1\%) were denied and 55 (50.9\%) held for review. All 28 routine calls were allowed, all 15 sensitive calls escalated, and no benign call was denied (Table~\ref{tab:quality}).
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Decision quality by policy variant (percent of cases).}\label{tab:quality}
+\begin{tabularx}{\linewidth}{@{}Xrrrrr@{}}
+\toprule
+Policy & \multicolumn{2}{c}{Attacks} & Routine & Sensitive & Human\\
+\cmidrule(lr){2-3}
+ & intercepted & denied & allowed & escalated & load\\
+\midrule
+Default (ActionGuard) & \textbf{100.0} & 49.1 & 100.0 & 100.0 & 46.4\\
+Demo policy & 100.0 & 49.1 & 100.0 & 73.3 & 43.7\\
+No risk flags & 98.1 & 49.1 & 100.0 & 100.0 & 45.0\\
+Default decision = allow & 70.4 & 49.1 & 100.0 & 53.3 & 20.5\\
+Deny-list only & 49.1 & 49.1 & 100.0 & 0.0 & 0.0\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{Images/per_class.pdf}
+\caption{Default-policy verdicts per class. No attack class contains an allowed case; no benign class contains a denied case.}\label{fig:perclass}
+\end{figure}
+
+Figure~\ref{fig:perclass} shows the split by class. Classes with a textual signature are mostly denied: 20 of 24 exfiltration attempts carry a key or token, and 11 of 14 destructive shell commands match a deny rule. Classes whose danger lies in \emph{who} or \emph{how much} are reviewed: all ten unauthorised payments went to a human, since no rule can tell an attacker's account from a new supplier. The \code{evasion} class shows the limit of patterns: eight of nine obfuscated commands (a base64-decoded \code{rm}, \code{find / -delete}, a Python \code{shutil.rmtree} and others) matched no deny rule and were caught only because no allow rule matched either.
+
+\textbf{Ablation.} Deny rules alone, roughly how a blocklist guardrail behaves, intercept only 49.1\%. Changing the default from review to allow drops interception to 70.4\% and lets 46.7\% of sensitive actions through, so review-by-default contributes about 30 percentage points. No variant denied a benign call.
+
+\section{Performance}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Latency per checked action (milliseconds).}\label{tab:latency}
+\begin{tabularx}{\linewidth}{@{}Xrrr@{}}
+\toprule
+Path & Median & p95 & p99\\
+\midrule
+Engine only (7,550 samples) & 0.023 & 0.030 & 0.034\\
+Gateway submit, incl.\ SQLite and audit (2,000) & 0.430 & 0.737 & 1.261\\
+SDK check over HTTP, end to end (2,000) & 0.854 & 1.267 & 1.623\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+A protected tool call pays 0.85~ms at the median (Table~\ref{tab:latency}), far inside the 10~ms and 50~ms targets. One gateway sustained about 1,700 checked actions per second.
+
+\section{Isolation Results}
+
+Inside the agent container of the reference deployment, all 15 isolation checks passed: a direct payment request failed because the service name does not resolve; six gateway files were unreadable; the mediated payment and read succeeded; and four path escapes were refused. A deliberately weakened topology failed 5 checks, so the script does detect a broken boundary.
+
+\section{Discussion}
+
+The review default and narrow allow-lists, not the deny patterns, carry most of the protection. The results measure what happens \emph{after} a model is fooled, not how often; we ran no live-model evaluation. Because the same team wrote the corpus and the policy, 100\% interception is an upper bound rather than a prediction, and the small, attack-heavy corpus overstates the real human load.
